@@ -1,0 +1,388 @@
+"""Tests for Protocol abstractions, Flax Linen TDTModel, pygrain loader, and jaxtyping."""
+
+from __future__ import annotations
+
+from typing import cast
+
+import flax.linen as nn
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jaxtyping import TypeCheckError
+
+from jax_tdt.data import CharTokenizer, GrainDataLoader, Utterance
+from jax_tdt.decoding import make_decode_fns, tdt_beam_search, tdt_greedy_decode
+from jax_tdt.encoder import TransformerEncoder
+from jax_tdt.features import (
+    FeatureConfig,
+    IdentityFeatureAugment,
+    IdentityWaveformAugment,
+    LogMelFeatureExtractor,
+    SpecAugment,
+    SpeedPerturbAugment,
+)
+from jax_tdt.joiner import TDTJoiner
+from jax_tdt.loss import tdt_loss
+from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
+from jax_tdt.predictor import StatelessPredictionNetwork
+from jax_tdt.protocols import (
+    DataLoaderProtocol,
+    EncoderProtocol,
+    FeatureAugmentProtocol,
+    FeatureExtractorProtocol,
+    JoinerProtocol,
+    PredictionNetworkProtocol,
+    TokenizerProtocol,
+    WaveformAugmentProtocol,
+)
+from jax_tdt.types import Array, Float, Int, PyTree, typechecked
+
+
+def _tiny_config() -> TDTConfig:
+    return TDTConfig(
+        vocab_size=28,
+        blank_id=0,
+        durations=(0, 1, 2, 3, 4),
+        d_model=64,
+        num_heads=4,
+        num_layers=2,
+        d_ff=128,
+        conv_channels=32,
+        encoder_dropout=0.1,
+        pred_embed_dim=32,
+        pred_context_size=2,
+        joint_dim=64,
+        joint_dropout=0.1,
+    )
+
+
+def test_concrete_components_satisfy_protocols() -> None:
+    cfg = _tiny_config()
+    enc = TransformerEncoder(d_model=cfg.d_model, num_heads=cfg.num_heads, num_layers=1)
+    pred = StatelessPredictionNetwork(
+        vocab_size=cfg.vocab_size, embed_dim=cfg.pred_embed_dim, context_size=2
+    )
+    joiner = TDTJoiner(vocab_size=cfg.vocab_size, num_durations=len(cfg.durations))
+    tok = CharTokenizer()
+    fe = LogMelFeatureExtractor(FeatureConfig())
+    wav_aug = SpeedPerturbAugment()
+    id_wav_aug = IdentityWaveformAugment()
+    spec_aug = SpecAugment()
+    id_spec_aug = IdentityFeatureAugment()
+
+    dummy_utts = [
+        Utterance(
+            utt_id=f"u{i}",
+            speaker="s0",
+            text="A B",
+            feats=np.zeros((100, 80), dtype=np.float32),
+            target_ids=np.array([2, 1, 3], dtype=np.int32),
+        )
+        for i in range(6)
+    ]
+    loader = GrainDataLoader(dummy_utts, batch_size=2, shuffle=True, drop_last=True)
+
+    assert isinstance(enc, EncoderProtocol)
+    assert isinstance(pred, PredictionNetworkProtocol)
+    assert isinstance(joiner, JoinerProtocol)
+    assert isinstance(tok, TokenizerProtocol)
+    assert isinstance(fe, FeatureExtractorProtocol)
+    assert isinstance(wav_aug, WaveformAugmentProtocol)
+    assert isinstance(id_wav_aug, WaveformAugmentProtocol)
+    assert isinstance(spec_aug, FeatureAugmentProtocol)
+    assert isinstance(id_spec_aug, FeatureAugmentProtocol)
+    assert isinstance(loader, DataLoaderProtocol)
+
+
+def test_model_forward_shapes_and_stateless_predictor() -> None:
+    cfg = _tiny_config()
+    model = build_tdt_model(cfg)
+    rng = jax.random.PRNGKey(0)
+
+    feats = jnp.ones((2, 40, 80), dtype=jnp.float32)
+    feat_lens = jnp.array([40, 28], dtype=jnp.int32)
+    targets = jnp.array([[1, 2, 3, 4], [5, 6, 0, 0]], dtype=jnp.int32)
+
+    variables = model.init(rng, feats, feat_lens, targets, deterministic=True)
+    params = variables["params"]
+
+    # Predictor must be strictly embedding-only (only token_embed parameter table)
+    assert set(params["predictor"].keys()) == {"token_embed"}
+
+    tok_logits, dur_logits, enc_lens = cast(
+        tuple[jax.Array, jax.Array, jax.Array],
+        model.apply(
+            {"params": params},
+            feats,
+            feat_lens,
+            targets,
+            deterministic=False,
+            rngs={"dropout": jax.random.PRNGKey(1)},
+        ),
+    )
+
+    assert tok_logits.shape == (2, 10, 5, cfg.vocab_size)
+    assert dur_logits.shape == (2, 10, 5, len(cfg.durations))
+    np.testing.assert_array_equal(np.asarray(enc_lens), np.array([10, 7]))
+
+
+def test_step_methods_match_full_forward() -> None:
+    cfg = _tiny_config()
+    model = build_tdt_model(cfg)
+    rng = jax.random.PRNGKey(42)
+
+    feats = jax.random.normal(rng, (2, 32, 80), dtype=jnp.float32)
+    feat_lens = jnp.array([32, 24], dtype=jnp.int32)
+    targets = jnp.array([[3, 7, 12], [5, 1, 9]], dtype=jnp.int32)
+
+    params = model.init(rng, feats, feat_lens, targets, deterministic=True)["params"]
+    tok_full, dur_full, _ = cast(
+        tuple[jax.Array, jax.Array, jax.Array],
+        model.apply(
+            {"params": params}, feats, feat_lens, targets, deterministic=True
+        ),
+    )
+    enc_out, _ = cast(
+        tuple[jax.Array, jax.Array],
+        model.apply(
+            {"params": params}, feats, feat_lens, deterministic=True, method=model.encode
+        ),
+    )
+
+    # Walk predictor via protocol init_state / step and verify exact equivalence to full forward
+    pred_vec, state = cast(
+        tuple[jax.Array, PyTree],
+        model.apply({"params": params}, 2, method=model.init_pred_state),
+    )
+    for u in range(targets.shape[1] + 1):
+        for t in range(enc_out.shape[1]):
+            tok_step, dur_step = cast(
+                tuple[jax.Array, jax.Array],
+                model.apply(
+                    {"params": params}, enc_out[:, t, :], pred_vec, method=model.join_step
+                ),
+            )
+            np.testing.assert_allclose(
+                np.asarray(tok_step), np.asarray(tok_full[:, t, u, :]), rtol=1e-5, atol=1e-5
+            )
+            np.testing.assert_allclose(
+                np.asarray(dur_step), np.asarray(dur_full[:, t, u, :]), rtol=1e-5, atol=1e-5
+            )
+        if u < targets.shape[1]:
+            pred_vec, state = cast(
+                tuple[jax.Array, PyTree],
+                model.apply(
+                    {"params": params},
+                    targets[:, u],
+                    state,
+                    deterministic=True,
+                    method=model.pred_step,
+                ),
+            )
+
+
+def test_swappable_custom_protocol_components() -> None:
+    """Verify custom encoder, stateful predictor, and joiner drop cleanly into TDTModel."""
+
+    class LinearEncoder(nn.Module):
+        enc_dim: int = 16
+
+        @nn.compact
+        @typechecked
+        def __call__(
+            self,
+            feats: Float[Array, "batch time feat"],
+            feat_lengths: Int[Array, "batch"],
+            deterministic: bool = True,
+        ) -> tuple[Float[Array, "batch sub_time enc_dim"], Int[Array, "batch"]]:
+            del deterministic
+            return nn.Dense(self.enc_dim)(feats), feat_lengths
+
+    class RunningSumPredictor(nn.Module):
+        """Stateful toy predictor accumulating token embeddings."""
+
+        vocab_size: int = 8
+        pred_dim: int = 12
+        blank_id: int = 0
+
+        def setup(self) -> None:
+            self.emb = nn.Embed(self.vocab_size, self.pred_dim)
+
+        @typechecked
+        def __call__(
+            self,
+            targets: Int[Array, "batch target"],
+            deterministic: bool = True,
+        ) -> Float[Array, "batch target_plus_1 pred_dim"]:
+            del deterministic
+            b = targets.shape[0]
+            bos = jnp.full((b, 1), self.blank_id, dtype=targets.dtype)
+            seq = jnp.concatenate([bos, targets], axis=1)
+            return jnp.cumsum(self.emb(seq), axis=1)
+
+        @typechecked
+        def init_state(
+            self,
+            batch_size: int,
+        ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
+            bos = jnp.full((batch_size,), self.blank_id, dtype=jnp.int32)
+            h = self.emb(bos)
+            return h, h
+
+        @typechecked
+        def step(
+            self,
+            token: Int[Array, "batch"],
+            state: PyTree,
+            deterministic: bool = True,
+        ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
+            del deterministic
+            prev_h: Float[Array, "batch pred_dim"] = state  # type: ignore[assignment]
+            h = prev_h + self.emb(token)
+            return h, h
+
+    class ReluJoiner(nn.Module):
+        vocab_size: int = 8
+        num_durations: int = 3
+        joint_dim: int = 16
+
+        def setup(self) -> None:
+            self.ep = nn.Dense(self.joint_dim)
+            self.pp = nn.Dense(self.joint_dim)
+            self.out = nn.Dense(self.vocab_size + self.num_durations)
+
+        @typechecked
+        def __call__(
+            self,
+            enc_out: Float[Array, "batch time enc_dim"],
+            pred_out: Float[Array, "batch target_plus_1 pred_dim"],
+            deterministic: bool = True,
+        ) -> tuple[
+            Float[Array, "batch time target_plus_1 vocab"],
+            Float[Array, "batch time target_plus_1 num_durations"],
+        ]:
+            del deterministic
+            h = nn.relu(self.ep(enc_out)[:, :, None, :] + self.pp(pred_out)[:, None, :, :])
+            logits = self.out(h)
+            return logits[..., : self.vocab_size], logits[..., self.vocab_size :]
+
+        @typechecked
+        def join_step(
+            self,
+            enc_frame: Float[Array, "batch enc_dim"],
+            pred_vec: Float[Array, "batch pred_dim"],
+        ) -> tuple[Float[Array, "batch vocab"], Float[Array, "batch num_durations"]]:
+            h = nn.relu(self.ep(enc_frame) + self.pp(pred_vec))
+            logits = self.out(h)
+            return logits[..., : self.vocab_size], logits[..., self.vocab_size :]
+
+    enc = LinearEncoder()
+    pred = RunningSumPredictor()
+    joiner = ReluJoiner()
+    assert isinstance(enc, EncoderProtocol)
+    assert isinstance(pred, PredictionNetworkProtocol)
+    assert isinstance(joiner, JoinerProtocol)
+
+    model = TDTModel(encoder=enc, predictor=pred, joiner=joiner, durations=(0, 1, 2), blank_id=0)
+    rng = jax.random.PRNGKey(123)
+    feats = jax.random.normal(rng, (1, 4, 10), dtype=jnp.float32)
+    lens = jnp.array([4], dtype=jnp.int32)
+    targets = jnp.array([[2, 5]], dtype=jnp.int32)
+
+    params = model.init(rng, feats, lens, targets, deterministic=True)["params"]
+    enc_out, enc_lens = cast(
+        tuple[jax.Array, jax.Array],
+        model.apply({"params": params}, feats, lens, deterministic=True, method=model.encode),
+    )
+
+    decode_fns = make_decode_fns(model, params)
+    greedy = tdt_greedy_decode(enc_out[0], int(enc_lens[0]), decode_fns, durations=(0, 1, 2))
+    beam = tdt_beam_search(enc_out[0], int(enc_lens[0]), decode_fns, durations=(0, 1, 2), beam_size=4)
+    assert isinstance(greedy.tokens, tuple)
+    assert len(beam) > 0
+
+
+def test_grain_dataloader_buckets_and_epochs() -> None:
+    utts = [
+        Utterance(
+            utt_id=f"u{i}",
+            speaker="s0",
+            text="YES",
+            feats=np.ones((80 + i * 20, 80), dtype=np.float32),
+            target_ids=np.array([26, 6, 20], dtype=np.int32),
+        )
+        for i in range(10)
+    ]
+    loader = GrainDataLoader(
+        utts,
+        batch_size=4,
+        shuffle=True,
+        drop_last=True,
+        seed=7,
+        time_buckets=(256, 448),
+        target_buckets=(16, 32),
+    )
+    assert len(loader) == 2
+    batches_ep1 = list(loader)
+    batches_ep2 = list(loader)
+    assert len(batches_ep1) == 2
+    assert len(batches_ep2) == 2
+    assert batches_ep1[0].feats.shape == (4, 256, 80)
+    assert batches_ep1[0].targets.shape == (4, 16)
+    # Different epoch seeds should shuffle differently across epochs
+    ids_ep1 = [b.utt_ids for b in batches_ep1]
+    ids_ep2 = [b.utt_ids for b in batches_ep2]
+    assert ids_ep1 != ids_ep2
+
+
+def test_model_end_to_end_jit_grad() -> None:
+    cfg = _tiny_config()
+    model = build_tdt_model(cfg)
+    rng = jax.random.PRNGKey(3)
+    feats = jax.random.normal(rng, (2, 32, 80), dtype=jnp.float32)
+    feat_lens = jnp.array([32, 24], dtype=jnp.int32)
+    targets = jnp.array([[3, 7, 12], [5, 1, 0]], dtype=jnp.int32)
+    tgt_lens = jnp.array([3, 2], dtype=jnp.int32)
+
+    params = model.init(rng, feats, feat_lens, targets, deterministic=True)["params"]
+
+    @jax.jit
+    def loss_fn(p: dict) -> jax.Array:
+        tok_l, dur_l, enc_l = cast(
+            tuple[jax.Array, jax.Array, jax.Array],
+            model.apply(
+                {"params": p},
+                feats,
+                feat_lens,
+                targets,
+                deterministic=False,
+                rngs={"dropout": jax.random.PRNGKey(9)},
+            ),
+        )
+        return jnp.mean(
+            tdt_loss(tok_l, dur_l, targets, enc_l, tgt_lens, durations=model.durations, sigma=0.02)
+        )
+
+    val, grads = jax.value_and_grad(loss_fn)(params)
+    assert jnp.isfinite(val)
+    leaves = jax.tree_util.tree_leaves(grads)
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in leaves)
+
+
+def test_model_jaxtyping_dynamic_checks() -> None:
+    cfg = _tiny_config()
+    model = build_tdt_model(cfg)
+    rng = jax.random.PRNGKey(0)
+    feats = jnp.ones((2, 32, 80), dtype=jnp.float32)
+    feat_lens = jnp.array([32, 24], dtype=jnp.int32)
+    targets = jnp.ones((2, 3), dtype=jnp.int32)
+    params = model.init(rng, feats, feat_lens, targets, deterministic=True)["params"]
+
+    # Wrong feats rank (2D instead of 3D)
+    with pytest.raises(TypeCheckError):
+        model.apply({"params": params}, jnp.ones((32, 80), dtype=jnp.float32), feat_lens, targets)
+
+    # Wrong targets dtype (float32 instead of int)
+    with pytest.raises(TypeCheckError):
+        model.apply({"params": params}, feats, feat_lens, targets.astype(jnp.float32))

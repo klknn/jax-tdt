@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jax-tdt"
+version = "0.1.0"
+description = "Token-and-Duration Transducer (TDT) in Flax Linen with jaxtyping static/dynamic checking"
+requires-python = ">=3.11"
+dependencies = [
+    "jax>=0.4.30",
+    "flax>=0.8.5",
+    "optax>=0.2.3",
+    "jaxtyping>=0.2.34",
+    "typeguard==2.13.3",
+    "grain>=0.2.0",
+    "numpy>=1.26.0",
+    "scipy>=1.13.0",
+]
+
+[project.optional-dependencies]
+cuda12 = ["jax[cuda12]>=0.4.30"]
+dev = [
+    "pytest>=8.0.0",
+    "pyright>=1.1.380",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+
+[tool.pyright]
+pythonVersion = "3.12"
+include = ["src", "scripts", "tests"]
+typeCheckingMode = "standard"
+reportMissingTypeStubs = false
+reportPrivateImportUsage = false
