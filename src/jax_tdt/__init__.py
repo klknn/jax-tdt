@@ -30,6 +30,13 @@ from jax_tdt.features import (
     speed_perturb,
 )
 from jax_tdt.joiner import TDTJoiner
+from jax_tdt.librispeech import (
+    GrainLibriSpeechDataLoader,
+    LibriSpeechDataSource,
+    LibriSpeechRecord,
+    download_librispeech_split,
+    parse_librispeech_split,
+)
 from jax_tdt.loss import tdt_loss
 from jax_tdt.metrics import ErrorRateResult, compute_cer, compute_wer
 from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
@@ -44,6 +51,7 @@ from jax_tdt.protocols import (
     TokenizerProtocol,
     WaveformAugmentProtocol,
 )
+from jax_tdt.tokenizer import SentencePieceTokenizer
 
 __all__ = [
     "Batch",
@@ -58,11 +66,15 @@ __all__ = [
     "FeatureConfig",
     "FeatureExtractorProtocol",
     "GrainDataLoader",
+    "GrainLibriSpeechDataLoader",
     "IdentityFeatureAugment",
     "IdentityWaveformAugment",
     "JoinerProtocol",
+    "LibriSpeechDataSource",
+    "LibriSpeechRecord",
     "LogMelFeatureExtractor",
     "PredictionNetworkProtocol",
+    "SentencePieceTokenizer",
     "SpecAugment",
     "SpeedPerturbAugment",
     "StatelessPredictionNetwork",
@@ -79,9 +91,11 @@ __all__ = [
     "compute_cer",
     "compute_wer",
     "decode_dataset",
+    "download_librispeech_split",
     "extract_log_mel_fbank",
     "load_an4_datasets",
     "make_decode_fns",
+    "parse_librispeech_split",
     "spec_augment",
     "speed_perturb",
     "subsampled_lengths",
