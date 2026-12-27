@@ -17,7 +17,12 @@ from jax_tdt.decoding import (
     tdt_beam_search,
     tdt_greedy_decode,
 )
-from jax_tdt.encoder import Conv2dSubsampling, TransformerEncoder, subsampled_lengths
+from jax_tdt.encoder import (
+    Conv2dSubsampling,
+    TransformerEncoder,
+    build_attention_mask,
+    subsampled_lengths,
+)
 from jax_tdt.features import (
     FeatureConfig,
     IdentityFeatureAugment,
@@ -87,6 +92,7 @@ __all__ = [
     "Utterance",
     "UtteranceDataSource",
     "WaveformAugmentProtocol",
+    "build_attention_mask",
     "build_tdt_model",
     "compute_cer",
     "compute_wer",

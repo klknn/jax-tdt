@@ -172,6 +172,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-layers", type=int, default=6)
     parser.add_argument("--d-ff", type=int, default=768)
     parser.add_argument("--conv-channels", type=int, default=64)
+    parser.add_argument("--causal", action="store_true", default=False)
+    parser.add_argument("--left-context", type=int, default=None)
+    parser.add_argument("--right-context", type=int, default=None)
     parser.add_argument("--pred-embed-dim", type=int, default=64)
     parser.add_argument("--pred-context-size", type=int, default=2)
     parser.add_argument("--joint-dim", type=int, default=256)
@@ -244,6 +247,9 @@ def main() -> None:
         d_ff=args.d_ff,
         conv_channels=args.conv_channels,
         encoder_dropout=args.dropout,
+        causal=args.causal,
+        left_context=args.left_context,
+        right_context=args.right_context,
         pred_embed_dim=args.pred_embed_dim,
         pred_context_size=args.pred_context_size,
         joint_dim=args.joint_dim,

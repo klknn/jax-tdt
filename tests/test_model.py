@@ -13,7 +13,7 @@ from jaxtyping import TypeCheckError
 
 from jax_tdt.data import CharTokenizer, GrainDataLoader, Utterance
 from jax_tdt.decoding import make_decode_fns, tdt_beam_search, tdt_greedy_decode
-from jax_tdt.encoder import TransformerEncoder
+from jax_tdt.encoder import TransformerEncoder, build_attention_mask
 from jax_tdt.features import (
     FeatureConfig,
     IdentityFeatureAugment,
@@ -386,3 +386,75 @@ def test_model_jaxtyping_dynamic_checks() -> None:
     # Wrong targets dtype (float32 instead of int)
     with pytest.raises(TypeCheckError):
         model.apply({"params": params}, feats, feat_lens, targets.astype(jnp.float32))
+
+
+def test_streaming_causal_and_local_attention_mask() -> None:
+    pad = jnp.array([[True, True, True, True, False]], dtype=jnp.bool_)
+    mask = np.asarray(build_attention_mask(pad, causal=True, left_context=1))
+    # shape (1, 1, 5, 5): query i attends to j in [i-1, i] intersected with valid keys [0..3]
+    expected = np.array(
+        [
+            [True, False, False, False, False],   # i=0: {0}
+            [True, True, False, False, False],    # i=1: {0, 1}
+            [False, True, True, False, False],    # i=2: {1, 2}
+            [False, False, True, True, False],    # i=3: {2, 3}
+            [False, False, False, True, False],   # i=4 (padded query): {3} (j=4 masked)
+        ],
+        dtype=bool,
+    )
+    np.testing.assert_array_equal(mask[0, 0], expected)
+
+
+def test_transformer_encoder_strict_causality_and_locality() -> None:
+    enc = TransformerEncoder(
+        d_model=32,
+        num_heads=4,
+        num_layers=2,
+        d_ff=64,
+        conv_channels=16,
+        dropout_rate=0.0,
+        causal=True,
+        left_context=2,
+    )
+    rng = jax.random.PRNGKey(123)
+    # 64 raw frames -> 16 subsampled frames
+    feats = jax.random.normal(rng, (1, 64, 16), dtype=jnp.float32)
+    lens = jnp.array([64], dtype=jnp.int32)
+    params = enc.init(rng, feats, lens, deterministic=True)["params"]
+
+    out_ref, enc_lens = cast(
+        tuple[jax.Array, jax.Array],
+        enc.apply({"params": params}, feats, lens, deterministic=True),
+    )
+    assert int(enc_lens[0]) == 16
+
+    # 1. Strict causality: perturbing raw frames [32..63] must not affect subsampled frames [0..7]
+    #    (at stride-2 causal convs, subsampled frame s=7 uses raw frames up to 4*7 = 28 < 32)
+    feats_future_perturbed = feats.at[:, 32:, :].set(99.0)
+    out_future, _ = cast(
+        tuple[jax.Array, jax.Array],
+        enc.apply({"params": params}, feats_future_perturbed, lens, deterministic=True),
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_ref[:, :8, :]),
+        np.asarray(out_future[:, :8, :]),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    assert not np.allclose(np.asarray(out_ref[:, 8:, :]), np.asarray(out_future[:, 8:, :]))
+
+    # 2. Strict locality: with 2 layers and left_context=2, subsampled frame 15 depends on
+    #    subsampled frames [11..15], whose causal 2-layer conv receptive field starts at
+    #    4*11 - 6 = 38; perturbing early raw frames [0..20] must not affect frame 15.
+    feats_past_perturbed = feats.at[:, :20, :].set(-99.0)
+    out_past, _ = cast(
+        tuple[jax.Array, jax.Array],
+        enc.apply({"params": params}, feats_past_perturbed, lens, deterministic=True),
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_ref[:, 15:, :]),
+        np.asarray(out_past[:, 15:, :]),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    assert not np.allclose(np.asarray(out_ref[:, :5, :]), np.asarray(out_past[:, :5, :]))

@@ -28,6 +28,9 @@ class TDTConfig:
     d_ff: int = 768
     conv_channels: int = 64
     encoder_dropout: float = 0.15
+    causal: bool = False
+    left_context: int | None = None
+    right_context: int | None = None
 
     # Stateless (embedding-only) prediction network
     pred_embed_dim: int = 64
@@ -137,6 +140,9 @@ def build_tdt_model(config: TDTConfig) -> TDTModel:
         d_ff=config.d_ff,
         conv_channels=config.conv_channels,
         dropout_rate=config.encoder_dropout,
+        causal=config.causal,
+        left_context=config.left_context,
+        right_context=config.right_context,
     )
     predictor = StatelessPredictionNetwork(
         vocab_size=config.vocab_size,
