@@ -1,5 +1,12 @@
 """Token-and-Duration Transducer (TDT) in Flax Linen with jaxtyping."""
 
+from jax_tdt.checkpoint import (
+    LoadedCheckpoint,
+    load_checkpoint,
+    load_train_state,
+    save_checkpoint,
+    save_train_state,
+)
 from jax_tdt.data import (
     Batch,
     CharTokenizer,
@@ -56,6 +63,7 @@ from jax_tdt.protocols import (
     TokenizerProtocol,
     WaveformAugmentProtocol,
 )
+from jax_tdt.tensorboard import TensorBoardLogger
 from jax_tdt.tokenizer import SentencePieceTokenizer
 
 __all__ = [
@@ -77,6 +85,7 @@ __all__ = [
     "JoinerProtocol",
     "LibriSpeechDataSource",
     "LibriSpeechRecord",
+    "LoadedCheckpoint",
     "LogMelFeatureExtractor",
     "PredictionNetworkProtocol",
     "SentencePieceTokenizer",
@@ -87,6 +96,7 @@ __all__ = [
     "TDTDecodeFns",
     "TDTJoiner",
     "TDTModel",
+    "TensorBoardLogger",
     "TokenizerProtocol",
     "TransformerEncoder",
     "Utterance",
@@ -100,8 +110,12 @@ __all__ = [
     "download_librispeech_split",
     "extract_log_mel_fbank",
     "load_an4_datasets",
+    "load_checkpoint",
+    "load_train_state",
     "make_decode_fns",
     "parse_librispeech_split",
+    "save_checkpoint",
+    "save_train_state",
     "spec_augment",
     "speed_perturb",
     "subsampled_lengths",

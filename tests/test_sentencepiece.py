@@ -76,6 +76,7 @@ def test_librispeech_parse_and_grain_loader(tmp_path: Path) -> None:
         tokenizer=tok,
         batch_size=2,
         shuffle=True,
+        bucket_sort=True,
         drop_last=True,
         speed_factors=(0.9, 1.0, 1.1),
         time_buckets=(128, 256),
@@ -88,3 +89,6 @@ def test_librispeech_parse_and_grain_loader(tmp_path: Path) -> None:
     assert batches[0].feats.shape[0] == 2
     assert batches[0].feats.shape[2] == 80
     assert batches[0].targets.shape[0] == 2
+    # Ensure all 4 unique utterances are covered in one epoch
+    seen_utts = {uid for b in batches for uid in b.utt_ids}
+    assert seen_utts == {uid for uid, _ in texts}

@@ -26,10 +26,14 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
 - `src/jax_tdt/features.py` — `LogMelFeatureExtractor` (80-dim Log-Mel + CMVN), `SpeedPerturbAugment`, `SpecAugment`.
 - `src/jax_tdt/tokenizer.py` — `SentencePieceTokenizer` (`blank=0`, shifts SPM piece IDs by `+1`).
 - `src/jax_tdt/data.py` — CMU AN4 dataset downloader, `CharTokenizer`, `GrainDataLoader`.
-- `src/jax_tdt/librispeech.py` — LibriSpeech downloader, cached JSON manifest parser, lazy `GrainLibriSpeechDataLoader` with bucketed padding.
+- `src/jax_tdt/librispeech.py` — LibriSpeech downloader, cached JSON manifest parser, lazy `GrainLibriSpeechDataLoader` with jittered length-bucketed padding (`bucket_sort=True`).
+- `src/jax_tdt/checkpoint.py` — Atomic checkpoint (`save_checkpoint`/`load_checkpoint`) and resumable training-state (`save_train_state`/`load_train_state`) serialization supporting both `CharTokenizer` and `SentencePieceTokenizer`.
+- `src/jax_tdt/tensorboard.py` — Lightweight `TensorBoardLogger` wrapper (`tensorboardX`) for real-time loss, LR, CER/WER, `frames/step`, duration distributions, and sample transcripts.
 - `scripts/train.py` / `scripts/eval.py` — CMU AN4 training & evaluation scripts.
-- `scripts/train_librispeech.py` — LibriSpeech + SentencePiece training & evaluation script (defaults to streaming causal + local attention).
-- `tests/` — Unit tests for TDT loss (`test_tdt_loss.py`), model & streaming causality/locality (`test_model.py`), decoding (`test_decoding.py`), SentencePiece (`test_sentencepiece.py`), and CER/WER (`test_metrics.py`).
+- `scripts/train_librispeech.py` — LibriSpeech + SentencePiece training script (defaults to streaming causal + local attention, `--resume`, `--eval-every-updates`, `--extra-dev-split`, native `--tensorboard`).
+- `scripts/eval_librispeech.py` — Standalone multi-split LibriSpeech evaluation script (greedy + beam search, CER/WER, `frames/step`, duration distribution, RTF, JSON/JSONL export, optional `--tb-log-dir`).
+- `scripts/tb_sync.py` — Utility to tail `history.jsonl` / logs into TensorBoard event files.
+- `tests/` — Unit tests for TDT loss (`test_tdt_loss.py`), model & streaming causality/locality (`test_model.py`), decoding (`test_decoding.py`), SentencePiece & LibriSpeech loader (`test_sentencepiece.py`), checkpoint/resume (`test_checkpoint.py`), and CER/WER (`test_metrics.py`).
 
 ---
 
@@ -42,16 +46,23 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
 3. **`0e56cd3`** — Added streaming **causal Conv2D subsampling** and **causal + local window attention** (`causal`, `left_context`, `right_context`) to `TransformerEncoder`, `TDTConfig`, `scripts/train.py`, and `scripts/train_librispeech.py`.
    - Verified `pyright` (0 errors) and `pytest` (including strict zero-future-leakage and bounded left-receptive-field tests).
 
-### Interrupted / Next Task to Resume
-- **LibriSpeech (`train-clean-100`) streaming TDT + SentencePiece training**:
-  - On the previous machine, `dev-clean`, `test-clean`, and `train-clean-100` download/extraction and `spm_bpe_512.model` training completed, and the 7.07M-param streaming model (`causal=True, left_context=64, right_context=None`) initialized on GPU, **but the machine crashed right as training started** (before epoch 1 finished; no checkpoint was saved).
-  - **Immediate goal on the new machine**:
-    1. Set up the Python environment (see Section 4).
-    2. Run the streaming LibriSpeech experiment with `scripts/train_librispeech.py` (see Section 5).
-    3. Monitor training convergence (`dev_CER` / `dev_WER`, `frames/step`) and evaluate final `test-clean` Greedy + Beam Search WER/CER.
-  - **Optional follow-ups**:
-    - Update `scripts/eval.py` if standalone evaluation of `SentencePieceTokenizer` checkpoints is needed (currently `scripts/train_librispeech.py` runs final greedy + beam eval automatically at the end of training, while `scripts/eval.py` targets `CharTokenizer` AN4 checkpoints).
-    - Add streaming chunk-by-chunk / KV-cache inference if real-time streaming decoding is requested later.
+### Completed Pilot & Ongoing 960h Experiment
+4. **LibriSpeech tooling & evaluation pipeline**:
+   - Added `src/jax_tdt/checkpoint.py`, `src/jax_tdt/tensorboard.py`, `scripts/eval_librispeech.py`, `scripts/tb_sync.py`, `tests/test_checkpoint.py`, length-bucketed `GrainLibriSpeechDataLoader`, crash-safe `--resume`, mid-epoch `--eval-every-updates`, and dual-dev `--extra-dev-split` monitoring.
+   - Verified `pyright` (0 errors, 0 warnings) and `pytest` (29/29 passed).
+5. **Pilot `train-clean-100` streaming TDT run** (7.07M params, `causal=True, left_context=64`, BPE-512, Epoch 22 / 19,404 updates):
+   - Full `dev-clean` (2,703 utts) Greedy: **CER 8.49% / WER 20.75%** (`frames/step=2.68`, `RTF=0.0137`)
+   - Full `test-clean` (2,620 utts) Greedy: **CER 8.72% / WER 21.35%** (`frames/step=2.72`, `RTF=0.0113`)
+   - `test-clean` (first 400 utts) Beam-8: **CER 5.27% / WER 13.99%** (`RTF=0.1938`)
+   - Full `dev-other` (2,864 utts) Greedy: **CER 21.52% / WER 42.03%** (`frames/step=2.67`, `RTF=0.0100`)
+   - Full `test-other` (2,939 utts) Greedy: **CER 22.21% / WER 43.64%** (`frames/step=2.68`, `RTF=0.0099`)
+   - Checkpoint backed up at `/mnt/xigmanas/work/tdt/checkpoints_ls100/best.msgpack` and locally at `checkpoints/ls100_streaming/`.
+6. **Full 960h LibriSpeech (`train-clean-100` + `train-clean-360` + `train-other-500`, 278,627 utts / 948.7h)**:
+   - All 960h splits + `dev-clean`/`dev-other`/`test-clean`/`test-other` extracted & manifest-cached on local NVMe (`data/librispeech/`).
+   - Full 960h streaming TDT training active in `checkpoints/ls960_streaming/` (15 epochs / 130,605 updates, `--eval-every-updates 1000 --extra-dev-split dev-other`, native TensorBoard at `http://localhost:6006`).
+   - Progress at Epoch 3 / `upd 25,000` (19% of training, still near peak LR `1.45e-3`, 200-utt dev subsets):
+     - `dev-clean` Greedy: **CER 9.25% / WER 22.20%** (`frames/step=2.64`, already ahead of the 22-epoch 100h pilot's 9.62% / 23.08% on the same 200-utt dev subset)
+     - `dev-other` Greedy: **CER 14.22% / WER 29.19%** (`frames/step=2.66`, vs 21.52% / 42.03% for the 100h pilot)
 
 ---
 

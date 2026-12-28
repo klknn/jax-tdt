@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import time
 from typing import cast
 
 import jax
@@ -359,9 +360,11 @@ def decode_dataset(
     max_symbols_per_step: int = 5,
     length_penalty: float = 0.0,
     encode_batch_size: int = 32,
+    on_progress: Callable[[int, int, float], None] | None = None,
 ) -> tuple[list[tuple[int, ...]], dict[str, float]]:
     """Encode and decode a dataset with either TDT 'beam' or 'greedy' decoding."""
     decode_fns = make_decode_fns(model, params)
+    t_start = time.time()
 
     @jax.jit
     def encode_fn(
@@ -432,6 +435,9 @@ def decode_dataset(
                 raise ValueError(
                     f"Unknown decode mode: {mode!r} (expected 'beam' or 'greedy')"
                 )
+
+        if on_progress is not None:
+            on_progress(len(predictions), len(feats_list), time.time() - t_start)
 
     stats: dict[str, float] = {"total_enc_frames": float(total_enc_frames)}
     if mode == "greedy" and total_steps > 0:

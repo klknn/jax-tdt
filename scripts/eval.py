@@ -3,47 +3,17 @@
 from __future__ import annotations
 
 import argparse
-import json
 import time
 from pathlib import Path
 
-import flax.serialization as serialization
-import jax
-import jax.numpy as jnp
-
+from jax_tdt.checkpoint import load_checkpoint
 from jax_tdt.data import CharTokenizer, load_an4_datasets
 from jax_tdt.decoding import decode_dataset
 from jax_tdt.features import (
-    FeatureConfig,
     IdentityWaveformAugment,
     LogMelFeatureExtractor,
 )
 from jax_tdt.metrics import compute_cer, compute_wer
-from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
-
-
-def load_checkpoint(ckpt_path: Path) -> tuple[TDTModel, dict, FeatureConfig, dict]:
-    meta_path = ckpt_path.with_suffix(".json")
-    with open(meta_path, "r", encoding="utf-8") as f:
-        meta = json.load(f)
-
-    mcfg_dict = dict(meta["model_config"])
-    mcfg_dict["durations"] = tuple(mcfg_dict["durations"])
-    model_cfg = TDTConfig(**mcfg_dict)
-    feature_cfg = FeatureConfig(**meta["feature_config"])
-
-    model = build_tdt_model(model_cfg)
-    dummy_feats = jnp.zeros((1, 32, feature_cfg.n_mels), dtype=jnp.float32)
-    dummy_lens = jnp.array([32], dtype=jnp.int32)
-    dummy_targets = jnp.ones((1, 4), dtype=jnp.int32)
-    init_params = model.init(
-        jax.random.PRNGKey(0), dummy_feats, dummy_lens, dummy_targets, deterministic=True
-    )["params"]
-
-    with open(ckpt_path, "rb") as f:
-        params = serialization.from_bytes(init_params, f.read())
-
-    return model, params, feature_cfg, meta.get("metadata", {})
 
 
 def parse_args() -> argparse.Namespace:
@@ -60,7 +30,11 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     ckpt_path = Path(args.checkpoint)
-    model, params, feature_cfg, metadata = load_checkpoint(ckpt_path)
+    ckpt = load_checkpoint(ckpt_path)
+    model = ckpt.model
+    params = ckpt.params
+    feature_cfg = ckpt.feature_config
+    metadata = ckpt.metadata
     print(f"Loaded checkpoint: {ckpt_path} (metadata={metadata})", flush=True)
 
     tokenizer = CharTokenizer()

@@ -215,6 +215,7 @@ class GrainLibriSpeechDataLoader:
         feature_extractor: FeatureExtractorProtocol | None = None,
         batch_size: int = 8,
         shuffle: bool = True,
+        bucket_sort: bool = True,
         drop_last: bool = False,
         speed_factors: tuple[float, ...] = (1.0,),
         seed: int = 42,
@@ -222,11 +223,13 @@ class GrainLibriSpeechDataLoader:
         target_buckets: tuple[int, ...] = (64, 128),
         worker_count: int = 0,
     ) -> None:
-        self._source = LibriSpeechDataSource(records)
+        self._records = list(records)
+        self._source = LibriSpeechDataSource(self._records)
         self._tokenizer = tokenizer
         self._extractor = feature_extractor or LogMelFeatureExtractor(FeatureConfig())
         self._batch_size = batch_size
         self._shuffle = shuffle
+        self._bucket_sort = bucket_sort
         self._drop_last = drop_last
         self._speed_factors = speed_factors
         self._base_seed = seed
@@ -236,10 +239,30 @@ class GrainLibriSpeechDataLoader:
         self._worker_count = worker_count
 
     def __len__(self) -> int:
-        n = len(self._source)
+        n = len(self._records)
         if self._drop_last:
             return n // self._batch_size
         return (n + self._batch_size - 1) // self._batch_size
+
+    def _epoch_ordered_records(self, epoch_seed: int) -> list[LibriSpeechRecord]:
+        """Group utterances of similar duration with random jitter, then shuffle batches."""
+        rng = np.random.default_rng(epoch_seed)
+        durations = np.array([r.duration_sec for r in self._records], dtype=np.float32)
+        noisy = durations + rng.uniform(-1.0, 1.0, size=len(durations)).astype(np.float32)
+        order = np.argsort(noisy)
+
+        bsz = self._batch_size
+        chunks = [
+            order[i : i + bsz]
+            for i in range(0, len(order), bsz)
+            if (not self._drop_last) or (len(order[i : i + bsz]) == bsz)
+        ]
+        chunk_perm = rng.permutation(len(chunks))
+        ordered: list[LibriSpeechRecord] = []
+        for ci in chunk_perm:
+            for idx in chunks[int(ci)]:
+                ordered.append(self._records[int(idx)])
+        return ordered
 
     def __iter__(self) -> Iterator[Batch]:
         epoch_seed = self._base_seed + self._epoch
@@ -259,15 +282,26 @@ class GrainLibriSpeechDataLoader:
                 target_buckets=self._target_buckets,
             )
 
-        sampler = pygrain.IndexSampler(
-            num_records=len(self._source),
-            num_epochs=1,
-            shard_options=pygrain.NoSharding(),
-            shuffle=self._shuffle,
-            seed=epoch_seed,
-        )
+        if self._shuffle and self._bucket_sort and len(self._records) > 0:
+            epoch_source = LibriSpeechDataSource(self._epoch_ordered_records(epoch_seed))
+            sampler = pygrain.IndexSampler(
+                num_records=len(epoch_source),
+                num_epochs=1,
+                shard_options=pygrain.NoSharding(),
+                shuffle=False,
+                seed=epoch_seed,
+            )
+        else:
+            epoch_source = self._source
+            sampler = pygrain.IndexSampler(
+                num_records=len(epoch_source),
+                num_epochs=1,
+                shard_options=pygrain.NoSharding(),
+                shuffle=self._shuffle,
+                seed=epoch_seed,
+            )
         loader = pygrain.DataLoader(
-            data_source=self._source,
+            data_source=epoch_source,
             sampler=sampler,
             operations=[
                 extract_op,
