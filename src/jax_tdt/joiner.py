@@ -20,31 +20,14 @@ class TDTJoiner(nn.Module):
     dtype: Any = jnp.float32
 
     def setup(self) -> None:
-        self.enc_proj = nn.Dense(
-            features=self.joint_dim,
-            dtype=self.dtype,
-            param_dtype=jnp.float32,
-            name="enc_proj",
-        )
-        self.pred_proj = nn.Dense(
-            features=self.joint_dim,
-            dtype=self.dtype,
-            param_dtype=jnp.float32,
-            name="pred_proj",
-        )
+        def dense(feat: int, name: str) -> nn.Dense:
+            return nn.Dense(features=feat, dtype=self.dtype, param_dtype=jnp.float32, name=name)
+
+        self.enc_proj = dense(self.joint_dim, "enc_proj")
+        self.pred_proj = dense(self.joint_dim, "pred_proj")
         self.dropout = nn.Dropout(rate=self.dropout_rate)
-        self.token_head = nn.Dense(
-            features=self.vocab_size,
-            dtype=self.dtype,
-            param_dtype=jnp.float32,
-            name="token_head",
-        )
-        self.duration_head = nn.Dense(
-            features=self.num_durations,
-            dtype=self.dtype,
-            param_dtype=jnp.float32,
-            name="duration_head",
-        )
+        self.token_head = dense(self.vocab_size, "token_head")
+        self.duration_head = dense(self.num_durations, "duration_head")
 
     @typechecked
     def __call__(
@@ -57,13 +40,9 @@ class TDTJoiner(nn.Module):
         Float[Array, "batch time target_plus_1 num_durations"],
     ]:
         """Compute full lattice token and duration logits for training."""
-        enc_h = self.enc_proj(enc_out)    # (B, T, J)
-        pred_h = self.pred_proj(pred_out)  # (B, U+1, J)
-        joint_h = nn.tanh(enc_h[:, :, None, :] + pred_h[:, None, :, :])
+        joint_h = nn.tanh(self.enc_proj(enc_out)[:, :, None, :] + self.pred_proj(pred_out)[:, None, :, :])
         joint_h = self.dropout(joint_h, deterministic=deterministic)
-        token_logits = self.token_head(joint_h)
-        duration_logits = self.duration_head(joint_h)
-        return token_logits, duration_logits
+        return self.token_head(joint_h), self.duration_head(joint_h)
 
     @typechecked
     def join_step(
@@ -76,6 +55,4 @@ class TDTJoiner(nn.Module):
     ]:
         """Compute single-step token and duration logits for decoding."""
         joint_h = nn.tanh(self.enc_proj(enc_frame) + self.pred_proj(pred_vec))
-        token_logits = self.token_head(joint_h)
-        duration_logits = self.duration_head(joint_h)
-        return token_logits, duration_logits
+        return self.token_head(joint_h), self.duration_head(joint_h)

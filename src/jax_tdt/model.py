@@ -19,10 +19,12 @@ from jax_tdt.predictor import (
 from jax_tdt.protocols import EncoderProtocol, JoinerProtocol, PredictionNetworkProtocol
 from jax_tdt.types import Array, Float, Int, PyTree, typechecked
 
+_DTYPE_MAP: dict[str, Any] = {"float32": jnp.float32, "bfloat16": jnp.bfloat16}
+
 
 @dataclass(frozen=True)
 class TDTConfig:
-    """Configuration for the default Transformer + Stateless Predictor TDT model."""
+    """Configuration for building a :class:`TDTModel`."""
 
     vocab_size: int = 28
     blank_id: int = 0
@@ -59,17 +61,12 @@ class TDTConfig:
     joint_dropout: float = 0.15
     hat: bool = False
 
-    # Compute precision ("float32" or "bfloat16"; params & loss remain float32)
+    # Compute precision ("float32" or "bfloat16"; master weights & loss remain float32)
     compute_dtype: str = "float32"
 
 
 class TDTModel(nn.Module):
-    """End-to-end Token-and-Duration Transducer assembled from protocol-typed modules.
-
-    Any Flax Linen modules satisfying :class:`EncoderProtocol`,
-    :class:`PredictionNetworkProtocol`, and :class:`JoinerProtocol` can be
-    injected into ``TDTModel`` without modifying this class or the decoders.
-    """
+    """End-to-end Token-and-Duration Transducer assembled from protocol-typed modules."""
 
     encoder: EncoderProtocol
     predictor: PredictionNetworkProtocol
@@ -86,13 +83,11 @@ class TDTModel(nn.Module):
             )
         if self.predictor.blank_id != self.blank_id:
             raise ValueError(
-                f"Mismatched blank_id: model={self.blank_id}, "
-                f"predictor={self.predictor.blank_id}"
+                f"Mismatched blank_id: model={self.blank_id}, predictor={self.predictor.blank_id}"
             )
         if len(self.durations) != self.joiner.num_durations:
             raise ValueError(
-                f"Mismatched durations: len(durations)={len(self.durations)}, "
-                f"joiner.num_durations={self.joiner.num_durations}"
+                f"Mismatched durations: len={len(self.durations)}, joiner={self.joiner.num_durations}"
             )
 
     @property
@@ -111,13 +106,9 @@ class TDTModel(nn.Module):
         Float[Array, "batch sub_time target_plus_1 num_durations"],
         Int[Array, "batch"],
     ]:
-        enc_out, enc_lengths = self.encoder(
-            feats, feat_lengths, deterministic=deterministic
-        )
+        enc_out, enc_lengths = self.encoder(feats, feat_lengths, deterministic=deterministic)
         pred_out = self.predictor(targets, deterministic=deterministic)
-        token_logits, duration_logits = self.joiner(
-            enc_out, pred_out, deterministic=deterministic
-        )
+        token_logits, duration_logits = self.joiner(enc_out, pred_out, deterministic=deterministic)
         return token_logits, duration_logits, enc_lengths
 
     @typechecked
@@ -154,115 +145,83 @@ class TDTModel(nn.Module):
         return self.joiner.join_step(enc_frame, pred_vec)
 
 
-def _resolve_compute_dtype(name: str) -> Any:
-    if name == "float32":
-        return jnp.float32
-    if name == "bfloat16":
-        return jnp.bfloat16
-    raise ValueError(f"Unsupported compute_dtype {name!r}; expected 'float32' or 'bfloat16'")
+def _build_encoder(cfg: TDTConfig, dtype: Any) -> EncoderProtocol:
+    common: dict[str, Any] = dict(
+        d_model=cfg.d_model,
+        num_heads=cfg.num_heads,
+        num_layers=cfg.num_layers,
+        d_ff=cfg.d_ff,
+        conv_channels=cfg.conv_channels,
+        dropout_rate=cfg.encoder_dropout,
+        causal=cfg.causal,
+        left_context=cfg.left_context,
+        right_context=cfg.right_context,
+        subsampling_factor=cfg.subsampling_factor,
+        use_rope=cfg.use_rope,
+        dtype=dtype,
+    )
+    if cfg.encoder_type == "transformer":
+        return TransformerEncoder(**common)
+    if cfg.encoder_type == "conformer":
+        return ConformerEncoder(**common, conv_kernel_size=cfg.conv_kernel_size)
+    raise ValueError(f"Unknown encoder_type {cfg.encoder_type!r}; expected 'transformer' or 'conformer'")
+
+
+def _build_predictor(cfg: TDTConfig, dtype: Any) -> PredictionNetworkProtocol:
+    base: dict[str, Any] = dict(
+        vocab_size=cfg.vocab_size, embed_dim=cfg.pred_embed_dim, blank_id=cfg.blank_id, dtype=dtype
+    )
+    if cfg.predictor_type == "stateless":
+        return StatelessPredictionNetwork(**base, context_size=cfg.pred_context_size)
+    if cfg.predictor_type == "v2_embed":
+        return V2EmbeddingPredictionNetwork(
+            **base,
+            hidden_dim=cfg.pred_hidden_dim,
+            context_size=cfg.pred_context_size,
+            num_heads=cfg.pred_num_heads,
+            dropout_rate=cfg.pred_dropout,
+        )
+    if cfg.predictor_type == "lstm":
+        return LSTMPredictionNetwork(
+            **base,
+            hidden_dim=cfg.pred_hidden_dim,
+            num_layers=cfg.pred_num_layers,
+            dropout_rate=cfg.pred_dropout,
+        )
+    if cfg.predictor_type == "local_transformer":
+        return LocalTransformerPredictionNetwork(
+            **base,
+            hidden_dim=cfg.pred_hidden_dim,
+            num_heads=cfg.pred_num_heads,
+            num_layers=cfg.pred_num_layers,
+            d_ff=cfg.pred_d_ff,
+            left_context=cfg.pred_left_context,
+            dropout_rate=cfg.pred_dropout,
+            use_rope=cfg.use_rope,
+        )
+    raise ValueError(
+        f"Unknown predictor_type {cfg.predictor_type!r}; "
+        "expected 'stateless', 'v2_embed', 'lstm', or 'local_transformer'"
+    )
 
 
 def build_tdt_model(config: TDTConfig) -> TDTModel:
-    """Construct a TDTModel with configured encoder (transformer/conformer) and predictor (stateless/lstm)."""
-    dtype = _resolve_compute_dtype(config.compute_dtype)
-    encoder: EncoderProtocol
-    if config.encoder_type == "transformer":
-        encoder = TransformerEncoder(
-            d_model=config.d_model,
-            num_heads=config.num_heads,
-            num_layers=config.num_layers,
-            d_ff=config.d_ff,
-            conv_channels=config.conv_channels,
-            dropout_rate=config.encoder_dropout,
-            causal=config.causal,
-            left_context=config.left_context,
-            right_context=config.right_context,
-            subsampling_factor=config.subsampling_factor,
-            use_rope=config.use_rope,
-            dtype=dtype,
-        )
-    elif config.encoder_type == "conformer":
-        encoder = ConformerEncoder(
-            d_model=config.d_model,
-            num_heads=config.num_heads,
-            num_layers=config.num_layers,
-            d_ff=config.d_ff,
-            conv_channels=config.conv_channels,
-            conv_kernel_size=config.conv_kernel_size,
-            dropout_rate=config.encoder_dropout,
-            causal=config.causal,
-            left_context=config.left_context,
-            right_context=config.right_context,
-            subsampling_factor=config.subsampling_factor,
-            use_rope=config.use_rope,
-            dtype=dtype,
-        )
-    else:
+    """Construct a :class:`TDTModel` from :class:`TDTConfig`."""
+    if config.compute_dtype not in _DTYPE_MAP:
         raise ValueError(
-            f"Unknown encoder_type {config.encoder_type!r}; expected 'transformer' or 'conformer'"
+            f"Unsupported compute_dtype {config.compute_dtype!r}; expected 'float32' or 'bfloat16'"
         )
-
-    predictor: PredictionNetworkProtocol
-    if config.predictor_type == "stateless":
-        predictor = StatelessPredictionNetwork(
-            vocab_size=config.vocab_size,
-            embed_dim=config.pred_embed_dim,
-            context_size=config.pred_context_size,
-            blank_id=config.blank_id,
-            dtype=dtype,
-        )
-    elif config.predictor_type == "lstm":
-        predictor = LSTMPredictionNetwork(
-            vocab_size=config.vocab_size,
-            embed_dim=config.pred_embed_dim,
-            hidden_dim=config.pred_hidden_dim,
-            num_layers=config.pred_num_layers,
-            dropout_rate=config.pred_dropout,
-            blank_id=config.blank_id,
-            dtype=dtype,
-        )
-    elif config.predictor_type == "v2_embed":
-        predictor = V2EmbeddingPredictionNetwork(
-            vocab_size=config.vocab_size,
-            embed_dim=config.pred_embed_dim,
-            hidden_dim=config.pred_hidden_dim,
-            context_size=config.pred_context_size,
-            num_heads=config.pred_num_heads,
-            dropout_rate=config.pred_dropout,
-            blank_id=config.blank_id,
-            dtype=dtype,
-        )
-    elif config.predictor_type == "local_transformer":
-        predictor = LocalTransformerPredictionNetwork(
-            vocab_size=config.vocab_size,
-            embed_dim=config.pred_embed_dim,
-            hidden_dim=config.pred_hidden_dim,
-            num_heads=config.pred_num_heads,
-            num_layers=config.pred_num_layers,
-            d_ff=config.pred_d_ff,
-            left_context=config.pred_left_context,
-            dropout_rate=config.pred_dropout,
-            blank_id=config.blank_id,
-            use_rope=config.use_rope,
-            dtype=dtype,
-        )
-    else:
-        raise ValueError(
-            f"Unknown predictor_type {config.predictor_type!r}; "
-            "expected 'stateless', 'v2_embed', 'lstm', or 'local_transformer'"
-        )
-
-    joiner = TDTJoiner(
-        vocab_size=config.vocab_size,
-        num_durations=len(config.durations),
-        joint_dim=config.joint_dim,
-        dropout_rate=config.joint_dropout,
-        dtype=dtype,
-    )
+    dtype = _DTYPE_MAP[config.compute_dtype]
     return TDTModel(
-        encoder=encoder,
-        predictor=predictor,
-        joiner=joiner,
+        encoder=_build_encoder(config, dtype),
+        predictor=_build_predictor(config, dtype),
+        joiner=TDTJoiner(
+            vocab_size=config.vocab_size,
+            num_durations=len(config.durations),
+            joint_dim=config.joint_dim,
+            dropout_rate=config.joint_dropout,
+            dtype=dtype,
+        ),
         durations=config.durations,
         blank_id=config.blank_id,
         hat=config.hat,
