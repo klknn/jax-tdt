@@ -25,7 +25,11 @@ from jax_tdt.features import (
 from jax_tdt.joiner import TDTJoiner
 from jax_tdt.loss import tdt_loss
 from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
-from jax_tdt.predictor import LSTMPredictionNetwork, StatelessPredictionNetwork
+from jax_tdt.predictor import (
+    LSTMPredictionNetwork,
+    LocalTransformerPredictionNetwork,
+    StatelessPredictionNetwork,
+)
 from jax_tdt.protocols import (
     DataLoaderProtocol,
     EncoderProtocol,
@@ -667,3 +671,108 @@ def test_conformer_lstm_bfloat16_and_8x_subsampling() -> None:
     loss_val = tdt_loss(tok_l, dur_l, targets, enc_l, tgt_lens, durations=model.durations, sigma=0.05)
     assert loss_val.dtype == jnp.float32
     assert bool(jnp.all(jnp.isfinite(loss_val)))
+
+
+def test_local_transformer_predictor_kv_cache_equivalence_and_grad() -> None:
+    cfg = TDTConfig(
+        vocab_size=28,
+        blank_id=0,
+        durations=(0, 1, 2, 3, 4),
+        encoder_type="conformer",
+        d_model=32,
+        num_heads=4,
+        num_layers=1,
+        d_ff=64,
+        conv_channels=16,
+        conv_kernel_size=5,
+        subsampling_factor=8,
+        encoder_dropout=0.1,
+        causal=True,
+        left_context=4,
+        predictor_type="local_transformer",
+        pred_embed_dim=16,
+        pred_hidden_dim=32,
+        pred_num_layers=2,
+        pred_num_heads=4,
+        pred_d_ff=64,
+        pred_left_context=2,
+        pred_dropout=0.1,
+        joint_dim=32,
+        joint_dropout=0.1,
+    )
+    model = build_tdt_model(cfg)
+    assert isinstance(model.predictor, LocalTransformerPredictionNetwork)
+    assert isinstance(model.predictor, PredictionNetworkProtocol)
+
+    rng = jax.random.PRNGKey(88)
+    feats = jax.random.normal(rng, (2, 48, 80), dtype=jnp.float32)
+    feat_lens = jnp.array([48, 40], dtype=jnp.int32)
+    # 6 targets > pred_left_context=2 so KV-cache sliding window eviction is exercised
+    targets = jnp.array([[3, 7, 12, 4, 9, 2], [5, 1, 9, 8, 6, 3]], dtype=jnp.int32)
+    tgt_lens = jnp.array([6, 5], dtype=jnp.int32)
+
+    params = model.init(rng, feats, feat_lens, targets, deterministic=True)["params"]
+
+    tok_full, dur_full, _ = cast(
+        tuple[jax.Array, jax.Array, jax.Array],
+        model.apply({"params": params}, feats, feat_lens, targets, deterministic=True),
+    )
+    enc_out, enc_lens = cast(
+        tuple[jax.Array, jax.Array],
+        model.apply({"params": params}, feats, feat_lens, deterministic=True, method=model.encode),
+    )
+    pred_vec, state = cast(
+        tuple[jax.Array, PyTree],
+        model.apply({"params": params}, 2, method=model.init_pred_state),
+    )
+    for u in range(targets.shape[1] + 1):
+        tok_step, dur_step = cast(
+            tuple[jax.Array, jax.Array],
+            model.apply({"params": params}, enc_out[:, 0, :], pred_vec, method=model.join_step),
+        )
+        np.testing.assert_allclose(
+            np.asarray(tok_step), np.asarray(tok_full[:, 0, u, :]), rtol=1e-4, atol=1e-4
+        )
+        np.testing.assert_allclose(
+            np.asarray(dur_step), np.asarray(dur_full[:, 0, u, :]), rtol=1e-4, atol=1e-4
+        )
+        if u < targets.shape[1]:
+            pred_vec, state = cast(
+                tuple[jax.Array, PyTree],
+                model.apply(
+                    {"params": params},
+                    targets[:, u],
+                    state,
+                    deterministic=True,
+                    method=model.pred_step,
+                ),
+            )
+
+    @jax.jit
+    def loss_fn(p: dict) -> jax.Array:
+        tok_l, dur_l, enc_l = cast(
+            tuple[jax.Array, jax.Array, jax.Array],
+            model.apply(
+                {"params": p},
+                feats,
+                feat_lens,
+                targets,
+                deterministic=False,
+                rngs={"dropout": jax.random.PRNGKey(101)},
+            ),
+        )
+        return jnp.mean(
+            tdt_loss(tok_l, dur_l, targets, enc_l, tgt_lens, durations=model.durations, sigma=0.05)
+        )
+
+    val, grads = jax.value_and_grad(loss_fn)(params)
+    assert jnp.isfinite(val)
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
+
+    decode_fns = make_decode_fns(model, params)
+    g_res = tdt_greedy_decode(enc_out[0], int(enc_lens[0]), decode_fns, durations=model.durations)
+    b_res = tdt_beam_search(
+        enc_out[0], int(enc_lens[0]), decode_fns, durations=model.durations, beam_size=4
+    )
+    assert isinstance(g_res.tokens, tuple)
+    assert len(b_res) > 0

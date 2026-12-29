@@ -174,7 +174,7 @@ class Conv2dSubsampling(nn.Module):
 
 
 class RoPEMultiHeadAttention(nn.Module):
-    """Multi-head self-attention with RoPE and optional streaming causal/local windowing."""
+    """Multi-head self-attention with optional RoPE (or NoPE) and streaming causal/local windowing."""
 
     d_model: int
     num_heads: int
@@ -182,6 +182,7 @@ class RoPEMultiHeadAttention(nn.Module):
     causal: bool = False
     left_context: int | None = None
     right_context: int | None = None
+    use_rope: bool = True
     dtype: Any = jnp.float32
 
     @nn.compact
@@ -211,8 +212,9 @@ class RoPEMultiHeadAttention(nn.Module):
         k = qkv[:, :, 1, :, :]
         v = qkv[:, :, 2, :, :]
 
-        q = _apply_rope(q)
-        k = _apply_rope(k)
+        if self.use_rope:
+            q = _apply_rope(q)
+            k = _apply_rope(k)
 
         scale = jnp.asarray(1.0 / (head_dim**0.5), dtype=jnp.float32)
         scores = jnp.einsum("bthd,bshd->bhts", q, k, preferred_element_type=jnp.float32) * scale
@@ -251,6 +253,7 @@ class TransformerEncoderLayer(nn.Module):
     causal: bool = False
     left_context: int | None = None
     right_context: int | None = None
+    use_rope: bool = True
     dtype: Any = jnp.float32
 
     @nn.compact
@@ -270,6 +273,7 @@ class TransformerEncoderLayer(nn.Module):
             causal=self.causal,
             left_context=self.left_context,
             right_context=self.right_context,
+            use_rope=self.use_rope,
             dtype=self.dtype,
             name="self_attn",
         )(h, padding_mask=padding_mask, deterministic=deterministic)
@@ -316,6 +320,7 @@ class TransformerEncoder(nn.Module):
     left_context: int | None = None
     right_context: int | None = None
     subsampling_factor: int = 4
+    use_rope: bool = True
     dtype: Any = jnp.float32
 
     @nn.compact
@@ -349,6 +354,7 @@ class TransformerEncoder(nn.Module):
                 causal=self.causal,
                 left_context=self.left_context,
                 right_context=self.right_context,
+                use_rope=self.use_rope,
                 dtype=self.dtype,
                 name=f"layer_{i}",
             )(x, padding_mask=padding_mask, deterministic=deterministic)
@@ -426,6 +432,7 @@ class ConformerEncoderLayer(nn.Module):
     causal: bool = False
     left_context: int | None = None
     right_context: int | None = None
+    use_rope: bool = True
     dtype: Any = jnp.float32
 
     @nn.compact
@@ -464,6 +471,7 @@ class ConformerEncoderLayer(nn.Module):
             causal=self.causal,
             left_context=self.left_context,
             right_context=self.right_context,
+            use_rope=self.use_rope,
             dtype=self.dtype,
             name="self_attn",
         )(h, padding_mask=padding_mask, deterministic=deterministic)
@@ -525,6 +533,7 @@ class ConformerEncoder(nn.Module):
     left_context: int | None = None
     right_context: int | None = None
     subsampling_factor: int = 4
+    use_rope: bool = True
     dtype: Any = jnp.float32
 
     @nn.compact
@@ -559,6 +568,7 @@ class ConformerEncoder(nn.Module):
                 causal=self.causal,
                 left_context=self.left_context,
                 right_context=self.right_context,
+                use_rope=self.use_rope,
                 dtype=self.dtype,
                 name=f"layer_{i}",
             )(x, padding_mask=padding_mask, deterministic=deterministic)

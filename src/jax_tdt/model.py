@@ -10,7 +10,11 @@ import jax.numpy as jnp
 
 from jax_tdt.encoder import ConformerEncoder, TransformerEncoder
 from jax_tdt.joiner import TDTJoiner
-from jax_tdt.predictor import LSTMPredictionNetwork, StatelessPredictionNetwork
+from jax_tdt.predictor import (
+    LSTMPredictionNetwork,
+    LocalTransformerPredictionNetwork,
+    StatelessPredictionNetwork,
+)
 from jax_tdt.protocols import EncoderProtocol, JoinerProtocol, PredictionNetworkProtocol
 from jax_tdt.types import Array, Float, Int, PyTree, typechecked
 
@@ -36,13 +40,17 @@ class TDTConfig:
     causal: bool = False
     left_context: int | None = None
     right_context: int | None = None
+    use_rope: bool = True
 
-    # Prediction network ("stateless" or "lstm")
+    # Prediction network ("stateless", "lstm", or "local_transformer")
     predictor_type: str = "stateless"
     pred_embed_dim: int = 64
     pred_context_size: int = 2
     pred_hidden_dim: int = 320
     pred_num_layers: int = 2
+    pred_num_heads: int = 4
+    pred_d_ff: int = 512
+    pred_left_context: int = 8
     pred_dropout: float = 0.1
 
     # Joint network
@@ -167,6 +175,7 @@ def build_tdt_model(config: TDTConfig) -> TDTModel:
             left_context=config.left_context,
             right_context=config.right_context,
             subsampling_factor=config.subsampling_factor,
+            use_rope=config.use_rope,
             dtype=dtype,
         )
     elif config.encoder_type == "conformer":
@@ -182,6 +191,7 @@ def build_tdt_model(config: TDTConfig) -> TDTModel:
             left_context=config.left_context,
             right_context=config.right_context,
             subsampling_factor=config.subsampling_factor,
+            use_rope=config.use_rope,
             dtype=dtype,
         )
     else:
@@ -208,9 +218,24 @@ def build_tdt_model(config: TDTConfig) -> TDTModel:
             blank_id=config.blank_id,
             dtype=dtype,
         )
+    elif config.predictor_type == "local_transformer":
+        predictor = LocalTransformerPredictionNetwork(
+            vocab_size=config.vocab_size,
+            embed_dim=config.pred_embed_dim,
+            hidden_dim=config.pred_hidden_dim,
+            num_heads=config.pred_num_heads,
+            num_layers=config.pred_num_layers,
+            d_ff=config.pred_d_ff,
+            left_context=config.pred_left_context,
+            dropout_rate=config.pred_dropout,
+            blank_id=config.blank_id,
+            use_rope=config.use_rope,
+            dtype=dtype,
+        )
     else:
         raise ValueError(
-            f"Unknown predictor_type {config.predictor_type!r}; expected 'stateless' or 'lstm'"
+            f"Unknown predictor_type {config.predictor_type!r}; "
+            "expected 'stateless', 'lstm', or 'local_transformer'"
         )
 
     joiner = TDTJoiner(

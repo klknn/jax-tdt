@@ -1,7 +1,8 @@
-"""Prediction Networks (Stateless embedding-only and multi-layer LSTM) in Flax Linen.
+"""Prediction Networks (Stateless, LSTM, and Causal Local-Attention Transformer) in Flax Linen.
 
-Both :class:`StatelessPredictionNetwork` and :class:`LSTMPredictionNetwork`
-implement :class:`jax_tdt.protocols.PredictionNetworkProtocol`.
+:class:`StatelessPredictionNetwork`, :class:`LSTMPredictionNetwork`, and
+:class:`LocalTransformerPredictionNetwork` all implement
+:class:`jax_tdt.protocols.PredictionNetworkProtocol`.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 
+from jax_tdt.encoder import build_attention_mask
 from jax_tdt.types import Array, Float, Int, PyTree, typechecked
 
 
@@ -225,3 +227,286 @@ class LSTMPredictionNetwork(nn.Module):
                 h = self.dropout(h, deterministic=deterministic)
 
         return h, tuple(new_carries)
+
+
+def _apply_rope_at_positions(
+    x: Float[Array, "batch time heads head_dim"],
+    positions: Float[Array, "time"],
+    base: float = 10000.0,
+) -> Float[Array, "batch time heads head_dim"]:
+    """Apply RoPE at explicit 1D positions (supports both full sequence and single step)."""
+    head_dim = x.shape[3]
+    if head_dim % 2 != 0:
+        raise ValueError(f"RoPE requires even head_dim, got {head_dim}")
+    half_dim = head_dim // 2
+    inv_freq = 1.0 / (base ** (jnp.arange(0, half_dim, dtype=jnp.float32) / half_dim))
+    angles = positions[:, None] * inv_freq[None, :]
+    cos = jnp.cos(angles)[None, :, None, :].astype(x.dtype)
+    sin = jnp.sin(angles)[None, :, None, :].astype(x.dtype)
+    x1 = x[..., :half_dim]
+    x2 = x[..., half_dim:]
+    return jnp.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1)
+
+
+class _LocalTransformerPredBlock(nn.Module):
+    """Single causal local-window Transformer block with exact sliding KV-cache stepping."""
+
+    hidden_dim: int
+    num_heads: int
+    d_ff: int
+    left_context: int
+    dropout_rate: float = 0.1
+    use_rope: bool = True
+    dtype: Any = jnp.float32
+
+    def setup(self) -> None:
+        if self.hidden_dim % self.num_heads != 0:
+            raise ValueError(
+                f"hidden_dim ({self.hidden_dim}) must be divisible by num_heads ({self.num_heads})"
+            )
+        self.head_dim = self.hidden_dim // self.num_heads
+        self.attn_norm = nn.LayerNorm(
+            dtype=self.dtype, param_dtype=jnp.float32, name="attn_norm"
+        )
+        self.qkv_proj = nn.Dense(
+            features=3 * self.hidden_dim,
+            use_bias=False,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="qkv_proj",
+        )
+        self.out_proj = nn.Dense(
+            features=self.hidden_dim,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="out_proj",
+        )
+        self.ffn_norm = nn.LayerNorm(
+            dtype=self.dtype, param_dtype=jnp.float32, name="ffn_norm"
+        )
+        self.ffn_in = nn.Dense(
+            features=self.d_ff,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="ffn_in",
+        )
+        self.ffn_out = nn.Dense(
+            features=self.hidden_dim,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="ffn_out",
+        )
+        self.drop = nn.Dropout(rate=self.dropout_rate)
+
+    def __call__(
+        self,
+        x: Float[Array, "batch time hidden_dim"],
+        deterministic: bool = True,
+    ) -> Float[Array, "batch time hidden_dim"]:
+        batch, seq_len, _ = x.shape
+        h = self.attn_norm(x)
+        qkv = self.qkv_proj(h).reshape((batch, seq_len, 3, self.num_heads, self.head_dim))
+        q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
+
+        if self.use_rope:
+            positions = jnp.arange(seq_len, dtype=jnp.float32)
+            q = _apply_rope_at_positions(q, positions)
+            k = _apply_rope_at_positions(k, positions)
+
+        scale = jnp.asarray(1.0 / (self.head_dim**0.5), dtype=jnp.float32)
+        scores = jnp.einsum("bthd,bshd->bhts", q, k, preferred_element_type=jnp.float32) * scale
+
+        all_valid = jnp.ones((batch, seq_len), dtype=jnp.bool_)
+        mask = build_attention_mask(
+            padding_mask=all_valid,
+            causal=True,
+            left_context=self.left_context,
+        )
+        scores = jnp.where(mask, scores, jnp.array(-1e9, dtype=jnp.float32))
+        attn = jax.nn.softmax(scores, axis=-1).astype(self.dtype)
+        attn = self.drop(attn, deterministic=deterministic)
+
+        ctx = jnp.einsum("bhts,bshd->bthd", attn, v).reshape((batch, seq_len, self.hidden_dim))
+        x = x + self.drop(self.out_proj(ctx), deterministic=deterministic)
+
+        f = self.ffn_norm(x)
+        f = self.drop(nn.gelu(self.ffn_in(f)), deterministic=deterministic)
+        f = self.drop(self.ffn_out(f), deterministic=deterministic)
+        return x + f
+
+    def step(
+        self,
+        x_t: Float[Array, "batch hidden_dim"],
+        k_cache: Float[Array, "batch cache_len heads head_dim"],
+        v_cache: Float[Array, "batch cache_len heads head_dim"],
+        step_idx: Int[Array, ""],
+        deterministic: bool = True,
+    ) -> tuple[
+        Float[Array, "batch hidden_dim"],
+        Float[Array, "batch cache_len heads head_dim"],
+        Float[Array, "batch cache_len heads head_dim"],
+    ]:
+        batch = x_t.shape[0]
+        h = self.attn_norm(x_t)
+        qkv = self.qkv_proj(h).reshape((batch, 1, 3, self.num_heads, self.head_dim))
+        q_t, k_t, v_t = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
+
+        if self.use_rope:
+            pos_arr = step_idx.astype(jnp.float32)[None]
+            q_t = _apply_rope_at_positions(q_t, pos_arr)
+            k_t = _apply_rope_at_positions(k_t, pos_arr)
+
+        if self.left_context > 0:
+            k_win = jnp.concatenate([k_cache, k_t], axis=1)  # (B, L+1, H, D)
+            v_win = jnp.concatenate([v_cache, v_t], axis=1)
+            new_k_cache = k_win[:, 1:, :, :]
+            new_v_cache = v_win[:, 1:, :, :]
+        else:
+            k_win = k_t
+            v_win = v_t
+            new_k_cache = k_cache
+            new_v_cache = v_cache
+
+        scale = jnp.asarray(1.0 / (self.head_dim**0.5), dtype=jnp.float32)
+        scores = (
+            jnp.einsum("bhd,bshd->bhs", q_t[:, 0], k_win, preferred_element_type=jnp.float32)
+            * scale
+        )
+        offsets = jnp.arange(-self.left_context, 1, dtype=jnp.int32)
+        valid = (step_idx + offsets) >= 0  # (L+1,)
+        scores = jnp.where(valid[None, None, :], scores, jnp.array(-1e9, dtype=jnp.float32))
+        attn = jax.nn.softmax(scores, axis=-1).astype(self.dtype)
+        attn = self.drop(attn, deterministic=deterministic)
+
+        ctx = jnp.einsum("bhs,bshd->bhd", attn, v_win).reshape((batch, self.hidden_dim))
+        x_t = x_t + self.drop(self.out_proj(ctx), deterministic=deterministic)
+
+        f = self.ffn_norm(x_t)
+        f = self.drop(nn.gelu(self.ffn_in(f)), deterministic=deterministic)
+        f = self.drop(self.ffn_out(f), deterministic=deterministic)
+        return x_t + f, new_k_cache, new_v_cache
+
+
+class LocalTransformerPredictionNetwork(nn.Module):
+    """Causal local-window Transformer prediction network with O(L) sliding KV-cache.
+
+    Satisfies :class:`jax_tdt.protocols.PredictionNetworkProtocol`. Runs 100%
+    parallel across the label sequence during training (no sequential scan),
+    while maintaining exact equivalence with incremental fixed-size KV-cache
+    stepping (``init_state`` / ``step``) during decoding.
+    """
+
+    vocab_size: int
+    embed_dim: int = 128
+    hidden_dim: int = 256
+    num_heads: int = 4
+    num_layers: int = 1
+    d_ff: int = 512
+    left_context: int = 8
+    dropout_rate: float = 0.1
+    blank_id: int = 0
+    use_rope: bool = True
+    dtype: Any = jnp.float32
+
+    def setup(self) -> None:
+        if self.num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {self.num_layers}")
+        if self.left_context < 0:
+            raise ValueError(f"left_context must be >= 0, got {self.left_context}")
+        self.embedding = nn.Embed(
+            num_embeddings=self.vocab_size,
+            features=self.embed_dim,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="token_embed",
+        )
+        self.in_proj = (
+            nn.Dense(
+                features=self.hidden_dim,
+                dtype=self.dtype,
+                param_dtype=jnp.float32,
+                name="in_proj",
+            )
+            if self.embed_dim != self.hidden_dim
+            else None
+        )
+        self.drop = nn.Dropout(rate=self.dropout_rate)
+        self.layers = [
+            _LocalTransformerPredBlock(
+                hidden_dim=self.hidden_dim,
+                num_heads=self.num_heads,
+                d_ff=self.d_ff,
+                left_context=self.left_context,
+                dropout_rate=self.dropout_rate,
+                use_rope=self.use_rope,
+                dtype=self.dtype,
+                name=f"layer_{i}",
+            )
+            for i in range(self.num_layers)
+        ]
+        self.final_norm = nn.LayerNorm(
+            dtype=self.dtype, param_dtype=jnp.float32, name="final_norm"
+        )
+
+    @property
+    def output_dim(self) -> int:
+        return self.hidden_dim
+
+    @typechecked
+    def __call__(
+        self,
+        targets: Int[Array, "batch target"],
+        deterministic: bool = True,
+    ) -> Float[Array, "batch target_plus_1 pred_dim"]:
+        batch = targets.shape[0]
+        bos = jnp.full((batch, 1), self.blank_id, dtype=targets.dtype)
+        seq = jnp.concatenate([bos, targets], axis=1)  # (B, U + 1)
+
+        h = self.embedding(seq)
+        if self.in_proj is not None:
+            h = self.in_proj(h)
+        h = self.drop(h, deterministic=deterministic)
+
+        for layer in self.layers:
+            h = layer(h, deterministic=deterministic)
+
+        return self.final_norm(h)
+
+    @typechecked
+    def init_state(
+        self,
+        batch_size: int,
+    ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
+        head_dim = self.hidden_dim // self.num_heads
+        zeros = jnp.zeros(
+            (batch_size, self.left_context, self.num_heads, head_dim),
+            dtype=self.dtype,
+        )
+        init_caches = tuple((zeros, zeros) for _ in range(self.num_layers))
+        zero_state: PyTree = (jnp.int32(0), init_caches)
+        bos = jnp.full((batch_size,), self.blank_id, dtype=jnp.int32)
+        return self.step(bos, zero_state, deterministic=True)
+
+    @typechecked
+    def step(
+        self,
+        token: Int[Array, "batch"],
+        state: PyTree,
+        deterministic: bool = True,
+    ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
+        step_idx, caches = state  # type: ignore[misc]
+        h = self.embedding(token)
+        if self.in_proj is not None:
+            h = self.in_proj(h)
+        h = self.drop(h, deterministic=deterministic)
+
+        new_caches: list[tuple[Array, Array]] = []
+        for layer, (k_cache, v_cache) in zip(self.layers, caches):
+            h, next_k, next_v = layer.step(
+                h, k_cache, v_cache, step_idx, deterministic=deterministic
+            )
+            new_caches.append((next_k, next_v))
+
+        out = self.final_norm(h)
+        next_state: PyTree = (step_idx + jnp.int32(1), tuple(new_caches))
+        return out, next_state

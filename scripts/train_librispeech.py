@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+import os
+
+# Avoid OpenBLAS/OMP thread oversubscription inside multithreaded pygrain loading
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
 import argparse
 import json
 import time
@@ -122,7 +129,64 @@ def build_grad_and_update_fns(
         )
         return new_params, new_ema_params, new_opt_state, mean_loss, grad_norm
 
-    return init_accum, accum_loss_and_grads, apply_accum_grads
+    @jax.jit
+    @typechecked
+    def single_train_step(
+        params: PyTree,
+        ema_params: PyTree,
+        opt_state: optax.OptState,
+        feats: Float[Array, "batch time feat"],
+        feat_lengths: Int[Array, "batch"],
+        targets: Int[Array, "batch target"],
+        target_lengths: Int[Array, "batch"],
+        rng: PRNGKeyArray,
+        step: Int[Array, ""],
+    ) -> tuple[PyTree, PyTree, optax.OptState, Float[Array, ""], Float[Array, ""]]:
+        aug_rng, drop_rng = jax.random.split(rng)
+        aug_feats = feature_augment(feats, feat_lengths, aug_rng)
+
+        def loss_fn(p: PyTree) -> Float[Array, ""]:
+            tok_logits, dur_logits, enc_lengths = cast(
+                tuple[Array, Array, Array],
+                model.apply(
+                    {"params": p},
+                    aug_feats,
+                    feat_lengths,
+                    targets,
+                    deterministic=False,
+                    rngs={"dropout": drop_rng},
+                ),
+            )
+            per_ex = tdt_loss(
+                tok_logits,
+                dur_logits,
+                targets,
+                enc_lengths,
+                target_lengths,
+                durations=model.durations,
+                blank_id=model.blank_id,
+                sigma=sigma,
+                fastemit_lambda=fastemit_lambda,
+            )
+            return jnp.mean(per_ex)
+
+        loss, grads = jax.value_and_grad(loss_fn)(params)
+        grad_norm = optax.global_norm(grads)
+        updates, new_opt_state = optimizer.update(grads, opt_state, params)
+        new_params = optax.apply_updates(params, updates)
+
+        eff_decay = jnp.minimum(
+            ema_decay,
+            (1.0 + step.astype(jnp.float32)) / (10.0 + step.astype(jnp.float32)),
+        )
+        new_ema_params = jax.tree_util.tree_map(
+            lambda e, p: eff_decay * e + (1.0 - eff_decay) * p,
+            ema_params,
+            new_params,
+        )
+        return new_params, new_ema_params, new_opt_state, loss, grad_norm
+
+    return init_accum, accum_loss_and_grads, apply_accum_grads, single_train_step
 
 
 def _extract_eval_feats(
@@ -177,7 +241,13 @@ def parse_args() -> argparse.Namespace:
         default=True,
         help="Group similarly-sized utterances into batches with jitter each epoch",
     )
-    parser.add_argument("--worker-count", type=int, default=4)
+    parser.add_argument("--worker-count", type=int, default=0)
+    parser.add_argument(
+        "--read-threads",
+        type=int,
+        default=8,
+        help="pygrain ReadOptions threads for zero-IPC parallel FLAC/fbank loading when worker-count=0",
+    )
     parser.add_argument("--lr", type=float, default=1.5e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--warmup-ratio", type=float, default=0.08)
@@ -203,6 +273,12 @@ def parse_args() -> argparse.Namespace:
         default=4,
         choices=[4, 8],
         help="Conv2D subsampling factor: 4 (40ms/frame) or 8 (80ms/frame FastConformer-style)",
+    )
+    parser.add_argument(
+        "--rope",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use RoPE positional embeddings (pass --no-rope for NoPE)",
     )
     parser.add_argument(
         "--compute-dtype",
@@ -241,12 +317,15 @@ def parse_args() -> argparse.Namespace:
         "--predictor-type",
         type=str,
         default="stateless",
-        choices=["stateless", "lstm"],
+        choices=["stateless", "lstm", "local_transformer"],
     )
     parser.add_argument("--pred-embed-dim", type=int, default=128)
     parser.add_argument("--pred-context-size", type=int, default=2)
     parser.add_argument("--pred-hidden-dim", type=int, default=320)
     parser.add_argument("--pred-num-layers", type=int, default=2)
+    parser.add_argument("--pred-num-heads", type=int, default=4)
+    parser.add_argument("--pred-d-ff", type=int, default=512)
+    parser.add_argument("--pred-left-context", type=int, default=8)
     parser.add_argument("--joint-dim", type=int, default=320)
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--eval-every", type=int, default=5)
@@ -357,9 +436,10 @@ def main() -> None:
         drop_last=True,
         speed_factors=(0.9, 1.0, 1.1),
         seed=args.seed,
-        time_buckets=(512, 768, 1024, 1280, 1536, 1792, 1920),
-        target_buckets=(48, 80, 112, 144),
+        time_buckets=(768, 1280, 1600, 1920),
+        target_buckets=(80, 112, 144),
         worker_count=args.worker_count,
+        read_threads=args.read_threads,
     )
 
     model_cfg = TDTConfig(
@@ -378,11 +458,15 @@ def main() -> None:
         causal=args.causal,
         left_context=args.left_context,
         right_context=args.right_context,
+        use_rope=args.rope,
         predictor_type=args.predictor_type,
         pred_embed_dim=args.pred_embed_dim,
         pred_context_size=args.pred_context_size,
         pred_hidden_dim=args.pred_hidden_dim,
         pred_num_layers=args.pred_num_layers,
+        pred_num_heads=args.pred_num_heads,
+        pred_d_ff=args.pred_d_ff,
+        pred_left_context=args.pred_left_context,
         pred_dropout=args.dropout,
         joint_dim=args.joint_dim,
         joint_dropout=args.dropout,
@@ -406,7 +490,8 @@ def main() -> None:
     print(
         f"Model parameters: total={n_params:,} ({n_params / 1e6:.2f}M), "
         f"{model_cfg.predictor_type} predictor={pred_params:,} | "
-        f"encoder={model_cfg.encoder_type} ({model_cfg.subsampling_factor}x, {model_cfg.compute_dtype}), "
+        f"encoder={model_cfg.encoder_type} ({model_cfg.subsampling_factor}x, {model_cfg.compute_dtype}, "
+        f"pos={'RoPE' if model_cfg.use_rope else 'NoPE'}), "
         f"streaming causal={model_cfg.causal}, "
         f"left_context={model_cfg.left_context}, right_context={model_cfg.right_context}",
         flush=True,
@@ -456,7 +541,7 @@ def main() -> None:
             flush=True,
         )
 
-    init_accum, accum_loss_and_grads, apply_accum_grads = build_grad_and_update_fns(
+    init_accum, accum_loss_and_grads, apply_accum_grads, single_train_step = build_grad_and_update_fns(
         model=model,
         optimizer=optimizer,
         feature_augment=feature_augment,
@@ -520,121 +605,163 @@ def main() -> None:
         ep_t0 = time.time()
         update_losses: list[float] = []
         gnorms: list[float] = []
+        pending_losses: list[Array] = []
+        pending_gnorms: list[Array] = []
         accum_loss, accum_grads = init_accum(params)
         accum_count = 0
 
+        def _flush_pending_metrics() -> tuple[float, float]:
+            if not pending_losses:
+                return (
+                    update_losses[-1] if update_losses else 0.0,
+                    gnorms[-1] if gnorms else 0.0,
+                )
+            vals_l = [float(x) for x in jax.device_get(pending_losses)]
+            vals_g = [float(x) for x in jax.device_get(pending_gnorms)]
+            update_losses.extend(vals_l)
+            gnorms.extend(vals_g)
+            pending_losses.clear()
+            pending_gnorms.clear()
+            return vals_l[-1], vals_g[-1]
+
         for batch in train_loader:
             rng, step_rng = jax.random.split(rng)
-            accum_loss, accum_grads = accum_loss_and_grads(
-                accum_loss,
-                accum_grads,
-                params,
-                jnp.asarray(batch.feats),
-                jnp.asarray(batch.feat_lengths),
-                jnp.asarray(batch.targets),
-                jnp.asarray(batch.target_lengths),
-                step_rng,
-            )
-            accum_count += 1
-
-            if accum_count == args.grad_accum:
-                params, ema_params, opt_state, mean_u_loss, gnorm = apply_accum_grads(
+            mean_u_loss: Array | None = None
+            gnorm: Array | None = None
+            if args.grad_accum == 1:
+                params, ema_params, opt_state, mean_u_loss, gnorm = single_train_step(
                     params,
                     ema_params,
                     opt_state,
-                    accum_loss,
-                    accum_grads,
+                    jnp.asarray(batch.feats),
+                    jnp.asarray(batch.feat_lengths),
+                    jnp.asarray(batch.targets),
+                    jnp.asarray(batch.target_lengths),
+                    step_rng,
                     jnp.int32(global_update),
                 )
-                loss_val = float(mean_u_loss)
-                gnorm_val = float(gnorm)
-                update_losses.append(loss_val)
-                gnorms.append(gnorm_val)
-                accum_loss, accum_grads = init_accum(params)
-                accum_count = 0
+            else:
+                accum_loss, accum_grads = accum_loss_and_grads(
+                    accum_loss,
+                    accum_grads,
+                    params,
+                    jnp.asarray(batch.feats),
+                    jnp.asarray(batch.feat_lengths),
+                    jnp.asarray(batch.targets),
+                    jnp.asarray(batch.target_lengths),
+                    step_rng,
+                )
+                accum_count += 1
+                if accum_count == args.grad_accum:
+                    params, ema_params, opt_state, mean_u_loss, gnorm = apply_accum_grads(
+                        params,
+                        ema_params,
+                        opt_state,
+                        accum_loss,
+                        accum_grads,
+                        jnp.int32(global_update),
+                    )
+                    accum_loss, accum_grads = init_accum(params)
+                    accum_count = 0
+
+            if mean_u_loss is not None and gnorm is not None:
+                pending_losses.append(mean_u_loss)
+                pending_gnorms.append(gnorm)
                 global_update += 1
 
-                if tb_logger.enabled and global_update % args.tb_log_every == 0:
-                    cur_lr_tb = float(np.asarray(schedule(global_update)))
-                    tb_logger.log_train_step(
-                        step=global_update,
-                        loss=loss_val,
-                        grad_norm=gnorm_val,
-                        lr=cur_lr_tb,
-                    )
-                    tb_logger.flush()
+                need_tb = tb_logger.enabled and (global_update % args.tb_log_every == 0)
+                need_log = global_update % 200 == 0
+                need_eval = (
+                    args.eval_every_updates > 0
+                    and global_update % args.eval_every_updates == 0
+                )
 
-                if global_update % 200 == 0:
-                    recent_loss = float(np.mean(update_losses[-200:]))
-                    cur_lr_mid = float(np.asarray(schedule(global_update)))
-                    elapsed = time.time() - ep_t0
-                    print(
-                        f"  [Epoch {epoch:3d} | upd {global_update:5d}/{total_updates} | {elapsed:5.1f}s] "
-                        f"lr={cur_lr_mid:.2e} | loss={recent_loss:6.2f} | gnorm={gnorm_val:5.2f}",
-                        flush=True,
-                    )
+                if need_tb or need_log or need_eval:
+                    loss_val, gnorm_val = _flush_pending_metrics()
+                    if need_tb:
+                        cur_lr_tb = float(np.asarray(schedule(global_update)))
+                        tb_logger.log_train_step(
+                            step=global_update,
+                            loss=loss_val,
+                            grad_norm=gnorm_val,
+                            lr=cur_lr_tb,
+                        )
+                        tb_logger.flush()
 
-                if args.eval_every_updates > 0 and global_update % args.eval_every_updates == 0:
-                    dev_cer, dev_wer, fps, dur_dist, _, extra_metrics = _run_dev_eval(
-                        epoch, global_update
-                    )
-                    cur_lr_mid = float(np.asarray(schedule(global_update)))
-                    recent_loss = float(np.mean(update_losses[-200:]))
-                    improved = ""
-                    if dev_wer < best_dev_wer:
-                        best_dev_wer = dev_wer
-                        save_checkpoint(
-                            save_dir / "best.msgpack",
-                            ema_params,
-                            model_cfg,
-                            feature_cfg,
+                    if need_log:
+                        recent_loss = float(np.mean(update_losses[-200:]))
+                        cur_lr_mid = float(np.asarray(schedule(global_update)))
+                        elapsed = time.time() - ep_t0
+                        print(
+                            f"  [Epoch {epoch:3d} | upd {global_update:5d}/{total_updates} | {elapsed:5.1f}s] "
+                            f"lr={cur_lr_mid:.2e} | loss={recent_loss:6.2f} | gnorm={gnorm_val:5.2f}",
+                            flush=True,
+                        )
+
+                    if need_eval:
+                        dev_cer, dev_wer, fps, dur_dist, _, extra_metrics = _run_dev_eval(
+                            epoch, global_update
+                        )
+                        cur_lr_mid = float(np.asarray(schedule(global_update)))
+                        recent_loss = float(np.mean(update_losses[-200:]))
+                        improved = ""
+                        if dev_wer < best_dev_wer:
+                            best_dev_wer = dev_wer
+                            save_checkpoint(
+                                save_dir / "best.msgpack",
+                                ema_params,
+                                model_cfg,
+                                feature_cfg,
+                                {
+                                    "epoch": epoch,
+                                    "global_update": global_update,
+                                    "dev_greedy_cer": dev_cer,
+                                    "dev_greedy_wer": dev_wer,
+                                    "frames_per_step": fps,
+                                    **extra_metrics,
+                                },
+                                spm_model_path=spm_model_path,
+                            )
+                            improved = " *BEST*"
+                        tb_logger.add_scalar("eval/dev_cer_pct", dev_cer, global_update)
+                        tb_logger.add_scalar("eval/dev_wer_pct", dev_wer, global_update)
+                        tb_logger.add_scalar("eval/frames_per_step", fps, global_update)
+                        for dk, frac in dur_dist.items():
+                            tb_logger.add_scalar(
+                                f"eval/dur_{dk}_pct", frac * 100.0, global_update
+                            )
+                        tb_logger.flush()
+                        extra_str = ""
+                        if args.extra_dev_split:
+                            tp = args.extra_dev_split.replace("-", "_")
+                            extra_str = (
+                                f" | {args.extra_dev_split}_CER={extra_metrics[f'{tp}_cer']:5.2f}%"
+                                f" WER={extra_metrics[f'{tp}_wer']:5.2f}%"
+                            )
+                        print(
+                            f"  [EVAL Epoch {epoch:3d} | upd {global_update:5d}/{total_updates}] "
+                            f"lr={cur_lr_mid:.2e} | loss={recent_loss:6.2f} | "
+                            f"dev_CER={dev_cer:5.2f}% | dev_WER={dev_wer:5.2f}% | "
+                            f"fps={fps:.2f}{extra_str}{improved}",
+                            flush=True,
+                        )
+                        _append_history(
+                            history_path,
                             {
                                 "epoch": epoch,
                                 "global_update": global_update,
+                                "mid_epoch": True,
+                                "lr": cur_lr_mid,
+                                "train_loss": recent_loss,
                                 "dev_greedy_cer": dev_cer,
                                 "dev_greedy_wer": dev_wer,
                                 "frames_per_step": fps,
+                                "duration_distribution": dur_dist,
                                 **extra_metrics,
                             },
-                            spm_model_path=spm_model_path,
                         )
-                        improved = " *BEST*"
-                    tb_logger.add_scalar("eval/dev_cer_pct", dev_cer, global_update)
-                    tb_logger.add_scalar("eval/dev_wer_pct", dev_wer, global_update)
-                    tb_logger.add_scalar("eval/frames_per_step", fps, global_update)
-                    for dk, frac in dur_dist.items():
-                        tb_logger.add_scalar(f"eval/dur_{dk}_pct", frac * 100.0, global_update)
-                    tb_logger.flush()
-                    extra_str = ""
-                    if args.extra_dev_split:
-                        tp = args.extra_dev_split.replace("-", "_")
-                        extra_str = (
-                            f" | {args.extra_dev_split}_CER={extra_metrics[f'{tp}_cer']:5.2f}%"
-                            f" WER={extra_metrics[f'{tp}_wer']:5.2f}%"
-                        )
-                    print(
-                        f"  [EVAL Epoch {epoch:3d} | upd {global_update:5d}/{total_updates}] "
-                        f"lr={cur_lr_mid:.2e} | loss={recent_loss:6.2f} | "
-                        f"dev_CER={dev_cer:5.2f}% | dev_WER={dev_wer:5.2f}% | "
-                        f"fps={fps:.2f}{extra_str}{improved}",
-                        flush=True,
-                    )
-                    _append_history(
-                        history_path,
-                        {
-                            "epoch": epoch,
-                            "global_update": global_update,
-                            "mid_epoch": True,
-                            "lr": cur_lr_mid,
-                            "train_loss": recent_loss,
-                            "dev_greedy_cer": dev_cer,
-                            "dev_greedy_wer": dev_wer,
-                            "frames_per_step": fps,
-                            "duration_distribution": dur_dist,
-                            **extra_metrics,
-                        },
-                    )
 
+        _flush_pending_metrics()
         ep_sec = time.time() - ep_t0
         mean_loss = float(np.mean(update_losses)) if update_losses else 0.0
         mean_gnorm = float(np.mean(gnorms)) if gnorms else 0.0
