@@ -17,9 +17,9 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
 
 - `src/jax_tdt/protocols.py` — Structural `Protocol` definitions for all swappable components.
 - `src/jax_tdt/types.py` — `jaxtyping` aliases and `typechecked` decorator (`typeguard`).
-- `src/jax_tdt/loss.py` — Exact Forward-Backward TDT loss (`jax.lax.scan` + $O(\log U)$ `associative_scan` for $d=0$ transitions, closed-form `custom_vjp`, $\sigma$ logit under-normalization, FastEmit $\lambda$).
-- `src/jax_tdt/encoder.py` — `Conv2dSubsampling` (4x/8x causal/non-causal), `build_attention_mask` (`causal`, `left_context`, `right_context`, `padding_mask`), `RoPEMultiHeadAttention`, `TransformerEncoder`, `ConformerConvModule`, `ConformerEncoderLayer`, `ConformerEncoder` (all supporting `bfloat16` compute with `float32` params/softmax).
-- `src/jax_tdt/predictor.py` — `StatelessPredictionNetwork` (embedding-only) and `LSTMPredictionNetwork` (multi-layer LSTM, exact `__call__` / `init_state` / `step` equivalence).
+- `src/jax_tdt/loss.py` — Exact Forward-Backward TDT loss (`jax.lax.scan` + $O(\log U)$ `associative_scan` for $d=0$ transitions, closed-form `custom_vjp`, $\sigma$ logit under-normalization, FastEmit $\lambda$, and optional Hybrid Autoregressive Transducer `hat=True` factorization via `hat_token_log_probs`).
+- `src/jax_tdt/encoder.py` — `Conv2dSubsampling` (4x/8x causal/non-causal), `build_attention_mask` (`causal`, `left_context`, `right_context`, `padding_mask`), `RoPEMultiHeadAttention` (`use_rope=True/False` for RoPE/NoPE), `TransformerEncoder`, `ConformerConvModule`, `ConformerEncoderLayer`, `ConformerEncoder` (all supporting `bfloat16` compute with `float32` params/softmax).
+- `src/jax_tdt/predictor.py` — `StatelessPredictionNetwork` (embedding-only), `V2EmbeddingPredictionNetwork` (Google Botros et al. 2021 multi-head position-weighted $N$-gram embedding predictor), `LSTMPredictionNetwork` (multi-layer LSTM), and `LocalTransformerPredictionNetwork` (causal local-window Transformer with fixed-size $O(L)$ KV cache), all with exact `__call__` / `init_state` / `step` equivalence.
 - `src/jax_tdt/joiner.py` — `TDTJoiner` (outputs separate token and duration logits).
 - `src/jax_tdt/model.py` — `TDTConfig`, `TDTModel`, `build_tdt_model`.
 - `src/jax_tdt/decoding.py` — `tdt_greedy_decode`, `tdt_beam_search` (time-synchronous beam search with `logaddexp` prefix merging and predictor state caching), `decode_dataset`.
@@ -37,7 +37,7 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
 
 ---
 
-## 3. Current Progress & Handoff Status (as of 2026-12-28)
+## 3. Current Progress & Handoff Status (as of 2026-12-29)
 
 ### Completed & Committed on `main`
 1. **`f30abac`** — Core TDT implementation in Flax Linen + `jaxtyping` + `protocols.py` + `pygrain` + AN4 recipe.
@@ -67,10 +67,17 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
      - Full `dev-other` Greedy: **CER 22.02% / WER 40.73%** (vs 42.03%, **−1.30% WER**, `RTF=0.0105`)
      - Full `test-other` Greedy: **CER 22.72% / WER 42.05%** (vs 43.64%, **−1.59% WER**, `RTF=0.0100`)
    - Checkpoint backed up at `/mnt/xigmanas/work/tdt/checkpoints_ls100_conformer_lstm_8x/best.msgpack` and locally at `checkpoints/ls100_conformer_lstm_8x/`.
-7. **Full 960h LibriSpeech (`train-clean-100` + `train-clean-360` + `train-other-500`, 278,627 utts / 948.7h)**:
+7. **Lightweight Streaming, Fast Pipeline, HAT-TDT, and V2 Embedding Predictor (`8c9d02d`, `b5fe1e1`)**:
+   - Eliminated CPU/IPC dataloader bottleneck (`_ExtractedLibriSpeechSource` with `worker_count=0, read_threads=8, OPENBLAS_NUM_THREADS=1`: **550–598 utts/s**, `data_wait = 0.5%`), tightened length bucketing to 4×3 `(768, 1280, 1600, 1920) × (80, 112, 144)`, deferred per-step device-to-host metric syncs, and added fused `single_train_step` for `grad_accum=1` — raising RTX 3070 Laptop steady-state GPU utilization from ~20% to **93–98%** (~74W, 6.2 GiB VRAM).
+   - Added `--no-rope` (NoPE), `--hat` (Hybrid Autoregressive Transducer factorization with exact closed-form VJP), `--predictor-type local_transformer`, and `--predictor-type v2_embed` (Botros et al. 2021). Verified `pyright` (0 errors, 0 warnings) and `pytest` (**47/47 passed**).
+   - **Matched 16-epoch lightweight streaming NoPE pilots (`train-clean-100`, 8L causal Conformer `d=192, k=9, 8x, bf16, left_context=32`):**
+     - **Pilot A — 1L LSTM + Std TDT** (7.68M, 460K pred, `3.15 min/ep`): `dev-clean` (200) `11.97% / 26.49%`, `dev-other` (200) `24.28% / 45.15%`, `test-clean` (200) Greedy `8.27% / 20.13%`, Beam-8 `6.94% / 17.50%` (`RTF=0.1326`).
+     - **Pilot C — 1L LSTM + HAT-TDT** (7.68M, 460K pred, `3.18 min/ep`): `dev-clean` (200) `12.57% / 27.89%`, `dev-other` (200) `24.65% / 45.75%`, `test-clean` (200) Greedy `8.40% / 20.22%`, Beam-8 **`6.98% / 17.29%`** (`RTF=0.1302`). Full 4-split Greedy: `dev-clean` `10.75% / 24.09%`, `test-clean` `11.00% / 24.71%`, `dev-other` `24.91% / 46.17%`, `test-other` `25.43% / 47.35%` (`RTF=0.010–0.014`).
+     - **Pilot D — V2 Multi-Head Embed (`N=2, H=4`) + HAT-TDT** (7.32M, **99K pred**, `2.81 min/ep`): `dev-clean` (200) `13.03% / 28.66%`, `dev-other` (200) `24.77% / 46.41%`, `test-clean` (200) Greedy `10.07% / 23.97%`, Beam-8 `8.04% / 20.09%` (`RTF=0.1189`).
+     - **Pilot B — 1L Local-Attn Transformer (`L=8, NoPE`) + Std TDT** (7.85M, 626K pred, `2.77 min/ep`): `dev-clean` (200) `16.11% / 35.28%`, `test-clean` (200) Greedy `12.42% / 29.41%`, Beam-8 `10.36% / 24.92%` (1-layer NoPE attention lacks positional cues and behaves as a bag-of-tokens).
+8. **Full 960h LibriSpeech (`train-clean-100` + `train-clean-360` + `train-other-500`, 278,627 utts / 948.7h)**:
    - All 960h splits + `dev-clean`/`dev-other`/`test-clean`/`test-other` extracted & manifest-cached on local NVMe (`data/librispeech/`).
-   - Earlier 7.07M Transformer+Stateless 960h run paused cleanly at Epoch 3 / `upd 25,000` (`dev-clean` 200-utt Greedy `9.25% CER / 22.20% WER`, `dev-other` `14.22% CER / 29.19% WER`; resumable in `checkpoints/ls960_streaming/`).
-   - **Active 960h run:** 14.18M Conformer + 2L LSTM (`8x`, `bfloat16`, `batch_size=16, grad_accum=2`) launched in `checkpoints/ls960_conformer_lstm_8x/` (15 epochs / 130,605 updates, `--eval-every-updates 1000 --extra-dev-split dev-other`, native TensorBoard at `http://localhost:6006`).
+   - Earlier paused 960h runs (resumable): `checkpoints/ls960_streaming/` (7.07M Transformer+Stateless, Ep 3 / `upd 25,000`) and `checkpoints/ls960_conformer_lstm_8x/` (14.18M Conformer+2L-LSTM, Ep 2 / `upd 15,000`). Ready to launch winning lightweight HAT-TDT architecture on full 960h.
 
 ---
 
