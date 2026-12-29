@@ -12,7 +12,10 @@ import pytest
 
 from jax_tdt.decoding import (
     TDTDecodeFns,
+    decode_dataset,
     make_decode_fns,
+    make_jit_beam_decoder,
+    make_jit_greedy_decoder,
     tdt_beam_search,
     tdt_greedy_decode,
 )
@@ -208,3 +211,150 @@ def test_beam_search_prefix_merging_beats_single_path() -> None:
         max_symbols_per_step=2,
     )
     assert hyps[0].tokens == (1,)
+
+
+@pytest.mark.parametrize(
+    "predictor_type", ["stateless", "v2_embed", "lstm", "local_transformer"]
+)
+@pytest.mark.parametrize("hat", [False, True])
+def test_jit_greedy_and_beam_match_python_reference(predictor_type: str, hat: bool) -> None:
+    """On-device while_loop greedy and lax.scan beam decoders match Python references across predictors."""
+    cfg = TDTConfig(
+        vocab_size=6,
+        blank_id=0,
+        durations=(0, 1, 2),
+        encoder_type="conformer",
+        d_model=16,
+        num_heads=2,
+        num_layers=1,
+        d_ff=32,
+        conv_channels=8,
+        conv_kernel_size=3,
+        subsampling_factor=4,
+        causal=True,
+        left_context=4,
+        predictor_type=predictor_type,
+        pred_embed_dim=8,
+        pred_hidden_dim=16,
+        pred_num_layers=1,
+        pred_num_heads=2,
+        pred_d_ff=32,
+        pred_context_size=2,
+        pred_left_context=3,
+        joint_dim=16,
+        hat=hat,
+    )
+    model = build_tdt_model(cfg)
+    rng = jax.random.PRNGKey(19)
+    # Batch of 3 with varied lengths including an empty utterance (enc_len == 0)
+    feats = jax.random.normal(rng, (3, 16, 16), dtype=jnp.float32)
+    feat_lens = jnp.array([16, 12, 0], dtype=jnp.int32)
+    dummy_targets = jnp.array([[1, 2], [3, 4], [1, 0]], dtype=jnp.int32)
+
+    params = model.init(rng, feats, feat_lens, dummy_targets, deterministic=True)["params"]
+    enc_out, enc_lens = cast(
+        tuple[jax.Array, jax.Array],
+        cast(nn.Module, model.encoder).apply(
+            {"params": params["encoder"]}, feats, feat_lens, deterministic=True
+        ),
+    )
+    # Explicitly test enc_len == 0 on last batch item
+    enc_lens = enc_lens.at[2].set(0)
+
+    decode_fns = make_decode_fns(model, params)
+    jit_greedy = make_jit_greedy_decoder(model, params, max_symbols_per_step=5, max_output_len=64)
+    jit_beam = make_jit_beam_decoder(
+        model,
+        params,
+        beam_size=64,
+        max_symbols_per_step=2,
+        top_k_tokens=cfg.vocab_size,
+        max_output_len=16,
+    )
+
+    g_toks, g_lens, g_scores, g_steps, g_dcnt = jit_greedy(enc_out, enc_lens)
+    b_toks, b_lens, b_scores = jit_beam(enc_out, enc_lens)
+
+    for i in range(3):
+        t_len = int(enc_lens[i])
+        ref_g = tdt_greedy_decode(
+            enc_out[i],
+            t_len,
+            decode_fns,
+            durations=model.durations,
+            blank_id=model.blank_id,
+            max_symbols_per_step=5,
+        )
+        got_g_tokens = tuple(int(x) for x in np.asarray(g_toks[i, : int(g_lens[i])]))
+        assert got_g_tokens == ref_g.tokens
+        assert int(g_steps[i]) == ref_g.num_steps
+        np.testing.assert_allclose(float(g_scores[i]), ref_g.score, rtol=1e-4, atol=1e-4)
+        for k, d in enumerate(model.durations):
+            assert int(g_dcnt[i, k]) == ref_g.duration_counts[d]
+
+        ref_b = tdt_beam_search(
+            enc_out[i],
+            t_len,
+            decode_fns,
+            durations=model.durations,
+            blank_id=model.blank_id,
+            beam_size=64,
+            max_symbols_per_step=2,
+            top_k_tokens=cfg.vocab_size,
+        )
+        got_b_tokens = tuple(int(x) for x in np.asarray(b_toks[i, 0, : int(b_lens[i, 0])]))
+        assert got_b_tokens == ref_b[0].tokens
+        np.testing.assert_allclose(float(b_scores[i, 0]), ref_b[0].score, rtol=1e-4, atol=1e-4)
+
+
+def test_decode_dataset_greedy_and_beam() -> None:
+    """Verify decode_dataset returns well-formed predictions and stats for greedy and beam modes."""
+    cfg = TDTConfig(
+        vocab_size=8,
+        blank_id=0,
+        durations=(0, 1, 2),
+        encoder_type="conformer",
+        d_model=16,
+        num_heads=2,
+        num_layers=2,
+        d_ff=32,
+        conv_channels=8,
+        conv_kernel_size=3,
+        scan_layers=True,
+        remat=True,
+        pred_embed_dim=8,
+        pred_context_size=2,
+        joint_dim=16,
+        hat=True,
+    )
+    model = build_tdt_model(cfg)
+    rng = jax.random.PRNGKey(29)
+    feats_list = [
+        np.asarray(jax.random.normal(jax.random.PRNGKey(i), (16 + 4 * i, 16), dtype=jnp.float32))
+        for i in range(4)
+    ]
+    params = model.init(
+        rng,
+        jnp.zeros((1, 16, 16), dtype=jnp.float32),
+        jnp.array([16], dtype=jnp.int32),
+        jnp.ones((1, 2), dtype=jnp.int32),
+        deterministic=True,
+    )["params"]
+
+    g_preds, g_stats = decode_dataset(model, params, feats_list, mode="greedy", encode_batch_size=2)
+    b_preds, b_stats = decode_dataset(
+        model,
+        params,
+        feats_list,
+        mode="beam",
+        beam_size=4,
+        max_symbols_per_step=3,
+        length_penalty=0.5,
+        encode_batch_size=2,
+    )
+    assert len(g_preds) == 4
+    assert len(b_preds) == 4
+    assert g_stats["enc_frames"] > 0
+    assert g_stats["decode_steps"] > 0
+    assert g_stats["frames_per_step"] > 0
+    assert b_stats["enc_frames"] == g_stats["enc_frames"]

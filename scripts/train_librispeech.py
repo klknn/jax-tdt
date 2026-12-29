@@ -252,6 +252,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--conv-kernel-size", type=int, default=15)
     p.add_argument("--subsampling-factor", type=int, default=4, choices=[4, 8])
     p.add_argument("--rope", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--scan-layers", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--remat", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--compute-dtype", type=str, default="float32", choices=["float32", "bfloat16"])
     p.add_argument("--matmul-precision", type=str, default="default", choices=["default", "tensorfloat32", "highest"])
     p.add_argument("--xla-cache-dir", type=str, default=".cache/jax_xla")
@@ -366,6 +368,8 @@ def main() -> None:
         left_context=args.left_context,
         right_context=args.right_context,
         use_rope=args.rope,
+        scan_layers=args.scan_layers,
+        remat=args.remat,
         predictor_type=args.predictor_type,
         pred_embed_dim=args.pred_embed_dim,
         pred_context_size=args.pred_context_size,

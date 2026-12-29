@@ -16,6 +16,7 @@ from jax_tdt.decoding import make_decode_fns, tdt_beam_search, tdt_greedy_decode
 from jax_tdt.encoder import (
     ConformerEncoder,
     ConformerEncoderLayer,
+    ScannedBlockStack,
     SpeechEncoder,
     TransformerEncoder,
     build_attention_mask,
@@ -554,6 +555,7 @@ def test_conformer_lstm_step_equivalence_jit_grad_and_decode() -> None:
     )
     model = build_tdt_model(cfg)
     assert isinstance(model.encoder, SpeechEncoder)
+    assert isinstance(model.encoder.blocks, tuple)
     assert isinstance(model.encoder.blocks[0], ConformerEncoderLayer)
     assert isinstance(model.predictor, LSTMPredictionNetwork)
     assert isinstance(model.predictor, PredictionNetworkProtocol)
@@ -916,3 +918,104 @@ def test_v2_embedding_predictor_equivalence_and_hat_grad() -> None:
     )
     assert isinstance(g_res.tokens, tuple)
     assert len(b_res) > 0
+
+
+@pytest.mark.parametrize("encoder_type", ["transformer", "conformer"])
+@pytest.mark.parametrize("remat", [False, True])
+def test_remat_scan_encoder_causality_and_grad(encoder_type: str, remat: bool) -> None:
+    """Verify ScannedBlockStack (nn.remat_scan) stacks params, keeps strict causality, and diffs cleanly."""
+    cfg = TDTConfig(
+        vocab_size=16,
+        blank_id=0,
+        durations=(0, 1, 2, 3, 4),
+        encoder_type=encoder_type,
+        d_model=24,
+        num_heads=4,
+        num_layers=3,
+        d_ff=48,
+        conv_channels=12,
+        conv_kernel_size=3,
+        subsampling_factor=4,
+        encoder_dropout=0.1,
+        causal=True,
+        left_context=2,
+        scan_layers=True,
+        remat=remat,
+        predictor_type="stateless",
+        pred_embed_dim=16,
+        pred_context_size=2,
+        joint_dim=24,
+        joint_dropout=0.1,
+        hat=True,
+        compute_dtype="bfloat16",
+    )
+    model = build_tdt_model(cfg)
+    assert isinstance(model.encoder, SpeechEncoder)
+    assert isinstance(model.encoder.blocks, ScannedBlockStack)
+
+    rng = jax.random.PRNGKey(404)
+    feats = jax.random.normal(rng, (2, 64, 16), dtype=jnp.float32)
+    feat_lens = jnp.array([64, 48], dtype=jnp.int32)
+    targets = jnp.array([[3, 7, 12], [5, 1, 0]], dtype=jnp.int32)
+    tgt_lens = jnp.array([3, 2], dtype=jnp.int32)
+
+    params = model.init(rng, feats, feat_lens, targets, deterministic=True)["params"]
+    # All block parameters must be stacked along axis 0 with leading dim == num_layers
+    block_leaves = jax.tree_util.tree_leaves(params["encoder"]["blocks"])
+    assert len(block_leaves) > 0
+    assert all(leaf.shape[0] == cfg.num_layers for leaf in block_leaves)
+    assert all(leaf.dtype == jnp.float32 for leaf in block_leaves)
+
+    # Strict causality: perturbing future frames [32..63] must not affect subsampled frames [0..7]
+    enc_mod = cast(nn.Module, model.encoder)
+    out_ref, enc_lens = cast(
+        tuple[jax.Array, jax.Array],
+        enc_mod.apply({"params": params["encoder"]}, feats[:1], feat_lens[:1], deterministic=True),
+    )
+    assert int(enc_lens[0]) == 16
+    feats_future = feats[:1].at[:, 32:, :].set(99.0)
+    out_future, _ = cast(
+        tuple[jax.Array, jax.Array],
+        enc_mod.apply({"params": params["encoder"]}, feats_future, feat_lens[:1], deterministic=True),
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_ref[:, :8, :], dtype=np.float32),
+        np.asarray(out_future[:, :8, :], dtype=np.float32),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    assert not np.allclose(
+        np.asarray(out_ref[:, 8:, :], dtype=np.float32),
+        np.asarray(out_future[:, 8:, :], dtype=np.float32),
+    )
+
+    # End-to-end JIT + value_and_grad with dropout under remat_scan
+    @jax.jit
+    def loss_fn(p: dict) -> jax.Array:
+        tok_l, dur_l, enc_l = cast(
+            tuple[jax.Array, jax.Array, jax.Array],
+            model.apply(
+                {"params": p},
+                feats,
+                feat_lens,
+                targets,
+                deterministic=False,
+                rngs={"dropout": jax.random.PRNGKey(505)},
+            ),
+        )
+        return jnp.mean(
+            tdt_loss(
+                tok_l,
+                dur_l,
+                targets,
+                enc_l,
+                tgt_lens,
+                durations=model.durations,
+                sigma=0.05,
+                hat=True,
+            )
+        )
+
+    val, grads = jax.value_and_grad(loss_fn)(params)
+    assert jnp.isfinite(val)
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))

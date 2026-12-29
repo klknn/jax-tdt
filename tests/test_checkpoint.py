@@ -174,3 +174,45 @@ def test_train_state_save_and_resume_roundtrip(tmp_path: Path) -> None:
         jax.tree_util.tree_leaves(opt_state), jax.tree_util.tree_leaves(r_opt)
     ):
         np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=0.0)
+
+
+def test_checkpoint_roundtrip_scanned_remat_model(tmp_path: Path) -> None:
+    tok = CharTokenizer()
+    cfg = TDTConfig(
+        vocab_size=tok.vocab_size,
+        blank_id=0,
+        durations=(0, 1, 2),
+        encoder_type="conformer",
+        d_model=16,
+        num_heads=2,
+        num_layers=3,
+        d_ff=32,
+        conv_channels=8,
+        conv_kernel_size=3,
+        causal=True,
+        left_context=4,
+        scan_layers=True,
+        remat=True,
+        pred_embed_dim=8,
+        pred_context_size=2,
+        joint_dim=16,
+        hat=True,
+    )
+    feat_cfg = FeatureConfig(n_mels=16)
+    model = build_tdt_model(cfg)
+    params = model.init(
+        jax.random.PRNGKey(11),
+        jnp.zeros((1, 16, 16), dtype=jnp.float32),
+        jnp.array([16], dtype=jnp.int32),
+        jnp.ones((1, 3), dtype=jnp.int32),
+        deterministic=True,
+    )["params"]
+
+    ckpt_path = tmp_path / "scanned_best.msgpack"
+    save_checkpoint(ckpt_path, params, cfg, feat_cfg, {"epoch": 1})
+    loaded = load_checkpoint(ckpt_path)
+    assert loaded.model_config == cfg
+    for orig, rest in zip(
+        jax.tree_util.tree_leaves(params), jax.tree_util.tree_leaves(loaded.params)
+    ):
+        np.testing.assert_allclose(np.asarray(orig), np.asarray(rest), atol=0.0)

@@ -44,6 +44,8 @@ class TDTConfig:
     left_context: int | None = None
     right_context: int | None = None
     use_rope: bool = True
+    scan_layers: bool = False
+    remat: bool = False
 
     # Prediction network ("stateless", "v2_embed", "lstm", or "local_transformer")
     predictor_type: str = "stateless"
@@ -137,6 +139,8 @@ def build_tdt_model(config: TDTConfig) -> TDTModel:
         right_context=config.right_context,
         subsampling_factor=config.subsampling_factor,
         use_rope=config.use_rope,
+        scan_layers=config.scan_layers,
+        remat=config.remat,
         dtype=dtype,
     )
     if config.encoder_type == "transformer":

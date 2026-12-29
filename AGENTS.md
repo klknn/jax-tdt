@@ -20,12 +20,12 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
 - `src/jax_tdt/loss.py` — Exact Forward-Backward TDT loss (`jax.lax.scan` + $O(\log U)$ `associative_scan` for $d=0$ transitions, closed-form `custom_vjp`, $\sigma$ logit under-normalization, FastEmit $\lambda$, and optional Hybrid Autoregressive Transducer `hat=True` factorization via `hat_token_log_probs`).
 - `src/jax_tdt/rope.py` — `apply_rope` (`float32` Rotary Position Embeddings with optional explicit positions).
 - `src/jax_tdt/layers.py` — Reusable Pre-LN building blocks (`Conv2dSubsampling`, `FeedForward`, `MultiHeadSelfAttention`, `ConformerConvModule`) and `subsampled_lengths` / `build_attention_mask` / `mask_padded`.
-- `src/jax_tdt/encoder.py` — Pure-composition `SpeechEncoder(frontend, blocks)`, `TransformerEncoderLayer`, `ConformerEncoderLayer`, and `TransformerEncoder` / `ConformerEncoder` builders (all supporting `bfloat16` compute with `float32` params/softmax/RoPE).
+- `src/jax_tdt/encoder.py` — Pure-composition `SpeechEncoder(frontend, blocks)`, `ScannedBlockStack` (`nn.remat_scan` for constant compile time & $O(1)$ depth activation memory), `TransformerEncoderLayer`, `ConformerEncoderLayer`, and `TransformerEncoder` / `ConformerEncoder` builders (all supporting `bfloat16` compute with `float32` params/softmax/RoPE).
 - `src/jax_tdt/predictor.py` — Pure-composition `WindowedPredictionNetwork(pooler)` (`ConcatPooler` for `StatelessPredictionNetwork`, `MultiHeadPosPooler` for Google Botros et al. 2021 `V2EmbeddingPredictionNetwork`), `LSTMPredictionNetwork`, and `LocalTransformerPredictionNetwork` (causal local-window Transformer with fixed-size $O(L)$ KV cache).
 - `src/jax_tdt/joiner.py` — `TDTJoiner` (outputs separate token and duration logits).
 - `src/jax_tdt/model.py` — `TDTConfig`, minimal `TDTModel` container, `build_tdt_model`.
 - `scripts/migrate_checkpoint.py` — CLI utility to migrate legacy flat-key `.msgpack` checkpoints to the pure-composition parameter layout.
-- `src/jax_tdt/decoding.py` — `tdt_greedy_decode`, `tdt_beam_search` (time-synchronous beam search with `logaddexp` prefix merging and predictor state caching), `decode_dataset`.
+- `src/jax_tdt/decoding.py` — Protocol-agnostic `tdt_greedy_decode` / `tdt_beam_search`, plus on-device `vmap`-batched `make_jit_greedy_decoder` (`jax.lax.while_loop`) and `make_jit_beam_decoder` (`jax.lax.scan` + ring buffer + $O(C^2)$ 64-bit rolling-hash `logaddexp` prefix merging) used by `decode_dataset`.
 - `src/jax_tdt/features.py` — `LogMelFeatureExtractor` (80-dim Log-Mel + CMVN), `SpeedPerturbAugment`, `SpecAugment`.
 - `src/jax_tdt/tokenizer.py` — `SentencePieceTokenizer` (`blank=0`, shifts SPM piece IDs by `+1`).
 - `src/jax_tdt/data.py` — CMU AN4 dataset downloader, `CharTokenizer`, `GrainDataLoader`.
