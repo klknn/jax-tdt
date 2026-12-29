@@ -80,14 +80,16 @@ def _apply_rope(
     inv_freq = 1.0 / (base ** (jnp.arange(0, half_dim, dtype=jnp.float32) / half_dim))
     positions = jnp.arange(seq_len, dtype=jnp.float32)
     angles = positions[:, None] * inv_freq[None, :]  # (time, half_dim)
-    cos = jnp.cos(angles)[None, :, None, :].astype(x.dtype)
-    sin = jnp.sin(angles)[None, :, None, :].astype(x.dtype)
+    cos = jnp.cos(angles)[None, :, None, :]
+    sin = jnp.sin(angles)[None, :, None, :]
 
-    x1 = x[..., :half_dim]
-    x2 = x[..., half_dim:]
+    # Apply rotary rotation in float32 to preserve phase accuracy under bfloat16/long-form streams
+    x_f32 = x.astype(jnp.float32)
+    x1 = x_f32[..., :half_dim]
+    x2 = x_f32[..., half_dim:]
     out1 = x1 * cos - x2 * sin
     out2 = x1 * sin + x2 * cos
-    return jnp.concatenate([out1, out2], axis=-1)
+    return jnp.concatenate([out1, out2], axis=-1).astype(x.dtype)
 
 
 class Conv2dSubsampling(nn.Module):
