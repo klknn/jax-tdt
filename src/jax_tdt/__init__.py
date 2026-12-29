@@ -71,6 +71,7 @@ from jax_tdt.protocols import (
     TokenizerProtocol,
     WaveformAugmentProtocol,
 )
+from jax_tdt.rope import apply_rope
 from jax_tdt.tensorboard import TensorBoardLogger
 from jax_tdt.tokenizer import SentencePieceTokenizer
 
@@ -116,6 +117,7 @@ __all__ = [
     "UtteranceDataSource",
     "V2EmbeddingPredictionNetwork",
     "WaveformAugmentProtocol",
+    "apply_rope",
     "build_attention_mask",
     "build_tdt_model",
     "compute_cer",

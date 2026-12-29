@@ -9,6 +9,7 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 
+from jax_tdt.rope import apply_rope
 from jax_tdt.types import Array, Bool, Float, Int, typechecked
 
 
@@ -53,29 +54,6 @@ def build_attention_mask(
         time_mask = time_mask & (k_pos >= q_pos - left_context)
 
     return padding_mask[:, None, None, :] & time_mask[None, None, :, :]
-
-
-@typechecked
-def apply_rope(
-    x: Float[Array, "batch time heads head_dim"],
-    positions: Float[Array, "time"] | None = None,
-    base: float = 10000.0,
-) -> Float[Array, "batch time heads head_dim"]:
-    """Apply Rotary Position Embeddings (RoPE) in float32 along the time axis."""
-    seq_len, head_dim = x.shape[1], x.shape[3]
-    if head_dim % 2 != 0:
-        raise ValueError(f"RoPE requires even head_dim, got {head_dim}")
-
-    half_dim = head_dim // 2
-    inv_freq = 1.0 / (base ** (jnp.arange(0, half_dim, dtype=jnp.float32) / half_dim))
-    pos = jnp.arange(seq_len, dtype=jnp.float32) if positions is None else positions.astype(jnp.float32)
-    angles = pos[:, None] * inv_freq[None, :]
-    cos = jnp.cos(angles)[None, :, None, :]
-    sin = jnp.sin(angles)[None, :, None, :]
-
-    x_f32 = x.astype(jnp.float32)
-    x1, x2 = x_f32[..., :half_dim], x_f32[..., half_dim:]
-    return jnp.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1).astype(x.dtype)
 
 
 def _mask_padded(x: Array, padding_mask: Bool[Array, "batch time"]) -> Array:

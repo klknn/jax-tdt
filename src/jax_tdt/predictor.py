@@ -13,7 +13,8 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 
-from jax_tdt.encoder import apply_rope, build_attention_mask
+from jax_tdt.encoder import build_attention_mask
+from jax_tdt.rope import apply_rope
 from jax_tdt.types import Array, Float, Int, PyTree, typechecked
 
 
