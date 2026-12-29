@@ -381,38 +381,6 @@ class ConformerEncoderLayer(nn.Module):
         return _mask_padded(_norm(self.dtype, "out_norm")(x), padding_mask)
 
 
-def _encode_stack(
-    feats: Float[Array, "batch time feat"],
-    feat_lengths: Int[Array, "batch"],
-    *,
-    d_model: int,
-    conv_channels: int,
-    dropout_rate: float,
-    causal: bool,
-    subsampling_factor: int,
-    dtype: Any,
-    num_layers: int,
-    make_layer: Callable[[int], nn.Module],
-    deterministic: bool,
-) -> tuple[Float[Array, "batch sub_time d_model"], Int[Array, "batch"]]:
-    """Shared Conv2D subsampling -> N encoder layers -> final LayerNorm pipeline."""
-    x, enc_lengths = Conv2dSubsampling(
-        d_model=d_model,
-        conv_channels=conv_channels,
-        dropout_rate=dropout_rate,
-        causal=causal,
-        subsampling_factor=subsampling_factor,
-        dtype=dtype,
-        name="subsampling",
-    )(feats, feat_lengths, deterministic=deterministic)
-
-    padding_mask = jnp.arange(x.shape[1])[None, :] < enc_lengths[:, None]
-    x = _mask_padded(x, padding_mask)
-    for i in range(num_layers):
-        x = make_layer(i)(x, padding_mask=padding_mask, deterministic=deterministic)
-    return _mask_padded(_norm(dtype, "final_norm")(x), padding_mask), enc_lengths
-
-
 class TransformerEncoder(nn.Module):
     """Speech Transformer Encoder with 4x/8x Conv2D subsampling and optional streaming mode."""
 
@@ -429,57 +397,21 @@ class TransformerEncoder(nn.Module):
     use_rope: bool = True
     dtype: Any = jnp.float32
 
-    @nn.compact
-    @typechecked
-    def __call__(
-        self,
-        feats: Float[Array, "batch time feat"],
-        feat_lengths: Int[Array, "batch"],
-        deterministic: bool = True,
-    ) -> tuple[Float[Array, "batch sub_time d_model"], Int[Array, "batch"]]:
-        return _encode_stack(
-            feats,
-            feat_lengths,
+    def make_layer(self, idx: int) -> nn.Module:
+        """Instantiate encoder layer ``idx`` (override in subclasses to swap block type)."""
+        return TransformerEncoderLayer(
             d_model=self.d_model,
-            conv_channels=self.conv_channels,
+            num_heads=self.num_heads,
+            d_ff=self.d_ff,
             dropout_rate=self.dropout_rate,
             causal=self.causal,
-            subsampling_factor=self.subsampling_factor,
+            left_context=self.left_context,
+            right_context=self.right_context,
+            use_rope=self.use_rope,
             dtype=self.dtype,
-            num_layers=self.num_layers,
-            make_layer=lambda i: TransformerEncoderLayer(
-                d_model=self.d_model,
-                num_heads=self.num_heads,
-                d_ff=self.d_ff,
-                dropout_rate=self.dropout_rate,
-                causal=self.causal,
-                left_context=self.left_context,
-                right_context=self.right_context,
-                use_rope=self.use_rope,
-                dtype=self.dtype,
-                name=f"layer_{i}",
-            ),
-            deterministic=deterministic,
+            name=f"layer_{idx}",
         )
 
-
-class ConformerEncoder(nn.Module):
-    """Speech Conformer Encoder with 4x/8x Conv2D subsampling and optional streaming causality."""
-
-    d_model: int = 256
-    num_heads: int = 4
-    num_layers: int = 8
-    d_ff: int = 1024
-    conv_channels: int = 64
-    conv_kernel_size: int = 15
-    dropout_rate: float = 0.1
-    causal: bool = False
-    left_context: int | None = None
-    right_context: int | None = None
-    subsampling_factor: int = 4
-    use_rope: bool = True
-    dtype: Any = jnp.float32
-
     @nn.compact
     @typechecked
     def __call__(
@@ -488,28 +420,42 @@ class ConformerEncoder(nn.Module):
         feat_lengths: Int[Array, "batch"],
         deterministic: bool = True,
     ) -> tuple[Float[Array, "batch sub_time d_model"], Int[Array, "batch"]]:
-        return _encode_stack(
-            feats,
-            feat_lengths,
+        x, enc_lengths = Conv2dSubsampling(
             d_model=self.d_model,
             conv_channels=self.conv_channels,
             dropout_rate=self.dropout_rate,
             causal=self.causal,
             subsampling_factor=self.subsampling_factor,
             dtype=self.dtype,
-            num_layers=self.num_layers,
-            make_layer=lambda i: ConformerEncoderLayer(
-                d_model=self.d_model,
-                num_heads=self.num_heads,
-                d_ff=self.d_ff,
-                conv_kernel_size=self.conv_kernel_size,
-                dropout_rate=self.dropout_rate,
-                causal=self.causal,
-                left_context=self.left_context,
-                right_context=self.right_context,
-                use_rope=self.use_rope,
-                dtype=self.dtype,
-                name=f"layer_{i}",
-            ),
-            deterministic=deterministic,
+            name="subsampling",
+        )(feats, feat_lengths, deterministic=deterministic)
+
+        padding_mask = jnp.arange(x.shape[1])[None, :] < enc_lengths[:, None]
+        x = _mask_padded(x, padding_mask)
+        for i in range(self.num_layers):
+            x = self.make_layer(i)(x, padding_mask=padding_mask, deterministic=deterministic)
+        return _mask_padded(_norm(self.dtype, "final_norm")(x), padding_mask), enc_lengths
+
+
+class ConformerEncoder(TransformerEncoder):
+    """Speech Conformer Encoder inheriting :class:`TransformerEncoder` with Conformer blocks."""
+
+    d_model: int = 256
+    num_layers: int = 8
+    d_ff: int = 1024
+    conv_kernel_size: int = 15
+
+    def make_layer(self, idx: int) -> nn.Module:
+        return ConformerEncoderLayer(
+            d_model=self.d_model,
+            num_heads=self.num_heads,
+            d_ff=self.d_ff,
+            conv_kernel_size=self.conv_kernel_size,
+            dropout_rate=self.dropout_rate,
+            causal=self.causal,
+            left_context=self.left_context,
+            right_context=self.right_context,
+            use_rope=self.use_rope,
+            dtype=self.dtype,
+            name=f"layer_{idx}",
         )
