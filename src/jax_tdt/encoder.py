@@ -255,14 +255,12 @@ class TransformerEncoderLayer(nn.Module):
     use_rope: bool = True
     dtype: Any = jnp.float32
 
-    @nn.compact
-    @typechecked
-    def __call__(
+    def _self_attn(
         self,
-        x: Float[Array, "batch time d_model"],
+        x: Array,
         padding_mask: Bool[Array, "batch time"],
-        deterministic: bool = True,
-    ) -> Float[Array, "batch time d_model"]:
+        deterministic: bool,
+    ) -> Array:
         attn = RoPEMultiHeadAttention(
             d_model=self.d_model,
             num_heads=self.num_heads,
@@ -274,34 +272,44 @@ class TransformerEncoderLayer(nn.Module):
             dtype=self.dtype,
             name="self_attn",
         )(_norm(self.dtype, "attn_norm")(x), padding_mask=padding_mask, deterministic=deterministic)
-        x = x + nn.Dropout(rate=self.dropout_rate)(attn, deterministic=deterministic)
+        return nn.Dropout(rate=self.dropout_rate)(attn, deterministic=deterministic)
 
-        x = x + _ffn_sublayer(
+    def _ffn(
+        self,
+        x: Array,
+        *,
+        prefix: str,
+        activation: Callable[[Array], Array],
+        deterministic: bool,
+    ) -> Array:
+        return _ffn_sublayer(
             x,
             d_model=self.d_model,
             d_ff=self.d_ff,
             dropout_rate=self.dropout_rate,
-            activation=nn.gelu,
+            activation=activation,
             dtype=self.dtype,
-            prefix="ffn",
+            prefix=prefix,
             deterministic=deterministic,
         )
+
+    @nn.compact
+    @typechecked
+    def __call__(
+        self,
+        x: Float[Array, "batch time d_model"],
+        padding_mask: Bool[Array, "batch time"],
+        deterministic: bool = True,
+    ) -> Float[Array, "batch time d_model"]:
+        x = x + self._self_attn(x, padding_mask, deterministic)
+        x = x + self._ffn(x, prefix="ffn", activation=nn.gelu, deterministic=deterministic)
         return _mask_padded(x, padding_mask)
 
 
-class ConformerEncoderLayer(nn.Module):
-    """Macaron-style Conformer block with optional causal streaming and local attention."""
+class ConformerEncoderLayer(TransformerEncoderLayer):
+    """Macaron-style Conformer block inheriting :class:`TransformerEncoderLayer`."""
 
-    d_model: int
-    num_heads: int
-    d_ff: int
     conv_kernel_size: int = 15
-    dropout_rate: float = 0.1
-    causal: bool = False
-    left_context: int | None = None
-    right_context: int | None = None
-    use_rope: bool = True
-    dtype: Any = jnp.float32
 
     @nn.compact
     @typechecked
@@ -312,31 +320,8 @@ class ConformerEncoderLayer(nn.Module):
         deterministic: bool = True,
     ) -> Float[Array, "batch time d_model"]:
         half = jnp.asarray(0.5, dtype=x.dtype)
-
-        x = x + half * _ffn_sublayer(
-            x,
-            d_model=self.d_model,
-            d_ff=self.d_ff,
-            dropout_rate=self.dropout_rate,
-            activation=nn.silu,
-            dtype=self.dtype,
-            prefix="ffn1",
-            deterministic=deterministic,
-        )
-
-        attn = RoPEMultiHeadAttention(
-            d_model=self.d_model,
-            num_heads=self.num_heads,
-            dropout_rate=self.dropout_rate,
-            causal=self.causal,
-            left_context=self.left_context,
-            right_context=self.right_context,
-            use_rope=self.use_rope,
-            dtype=self.dtype,
-            name="self_attn",
-        )(_norm(self.dtype, "attn_norm")(x), padding_mask=padding_mask, deterministic=deterministic)
-        x = x + nn.Dropout(rate=self.dropout_rate)(attn, deterministic=deterministic)
-
+        x = x + half * self._ffn(x, prefix="ffn1", activation=nn.silu, deterministic=deterministic)
+        x = x + self._self_attn(x, padding_mask, deterministic)
         x = x + ConformerConvModule(
             d_model=self.d_model,
             kernel_size=self.conv_kernel_size,
@@ -345,17 +330,7 @@ class ConformerEncoderLayer(nn.Module):
             dtype=self.dtype,
             name="conv_module",
         )(x, padding_mask=padding_mask, deterministic=deterministic)
-
-        x = x + half * _ffn_sublayer(
-            x,
-            d_model=self.d_model,
-            d_ff=self.d_ff,
-            dropout_rate=self.dropout_rate,
-            activation=nn.silu,
-            dtype=self.dtype,
-            prefix="ffn2",
-            deterministic=deterministic,
-        )
+        x = x + half * self._ffn(x, prefix="ffn2", activation=nn.silu, deterministic=deterministic)
         return _mask_padded(_norm(self.dtype, "out_norm")(x), padding_mask)
 
 

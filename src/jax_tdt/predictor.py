@@ -89,28 +89,32 @@ class StatelessPredictionNetwork(nn.Module):
     def output_dim(self) -> int:
         return self.embed_dim * self.context_size
 
+    def _encode_windows(self, windows: Array, deterministic: bool = True) -> Array:
+        """Map embedded N-token windows ``(..., N, E)`` to ``(..., output_dim)``."""
+        del deterministic
+        return windows.reshape((*windows.shape[:-2], self.output_dim))
+
     @typechecked
     def __call__(
         self,
         targets: Int[Array, "batch target"],
         deterministic: bool = True,
     ) -> Float[Array, "batch target_plus_1 pred_dim"]:
-        del deterministic
         windows = _embed_sliding_windows(self.embedding, targets, self.context_size, self.blank_id)
-        batch, u_plus_1 = windows.shape[0], windows.shape[1]
-        return windows.reshape((batch, u_plus_1, self.output_dim))
+        return self._encode_windows(windows, deterministic=deterministic)
 
     @typechecked
     def predict_context(
         self,
         context_tokens: Int[Array, "batch context"],
+        deterministic: bool = True,
     ) -> Float[Array, "batch pred_dim"]:
         if context_tokens.shape[1] != self.context_size:
             raise ValueError(
                 f"Expected context_tokens.shape[1] == {self.context_size}, "
                 f"got {context_tokens.shape[1]}"
             )
-        return self.embedding(context_tokens).reshape((context_tokens.shape[0], self.output_dim))
+        return self._encode_windows(self.embedding(context_tokens), deterministic=deterministic)
 
     @typechecked
     def init_state(
@@ -118,7 +122,7 @@ class StatelessPredictionNetwork(nn.Module):
         batch_size: int,
     ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
         context = jnp.full((batch_size, self.context_size), self.blank_id, dtype=jnp.int32)
-        return self.predict_context(context), context
+        return self.predict_context(context, deterministic=True), context
 
     @typechecked
     def step(
@@ -127,33 +131,26 @@ class StatelessPredictionNetwork(nn.Module):
         state: PyTree,
         deterministic: bool = True,
     ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
-        del deterministic
         prev_context: Int[Array, "batch context"] = state  # type: ignore[assignment]
         new_context = _shift_context(prev_context, token, self.context_size)
-        return self.predict_context(new_context), new_context
+        return self.predict_context(new_context, deterministic=deterministic), new_context
 
 
-class V2EmbeddingPredictionNetwork(nn.Module):
+class V2EmbeddingPredictionNetwork(StatelessPredictionNetwork):
     """Multi-head position-weighted finite-context embedding predictor (Botros et al., 2021)."""
 
-    vocab_size: int
     embed_dim: int = 128
     hidden_dim: int = 256
-    context_size: int = 2
     num_heads: int = 4
     dropout_rate: float = 0.1
-    blank_id: int = 0
-    dtype: Any = jnp.float32
 
     def setup(self) -> None:
-        if self.context_size < 1:
-            raise ValueError(f"context_size must be >= 1, got {self.context_size}")
+        super().setup()
         if self.embed_dim % self.num_heads != 0:
             raise ValueError(
                 f"embed_dim={self.embed_dim} must be divisible by num_heads={self.num_heads}"
             )
         head_dim = self.embed_dim // self.num_heads
-        self.embedding = _embed(self.vocab_size, self.embed_dim, self.dtype)
         self.pos_vectors = self.param(
             "pos_vectors",
             nn.initializers.normal(stddev=head_dim**-0.5),
@@ -168,7 +165,7 @@ class V2EmbeddingPredictionNetwork(nn.Module):
     def output_dim(self) -> int:
         return self.hidden_dim
 
-    def _pool_windows(self, windows: Array, deterministic: bool = True) -> Array:
+    def _encode_windows(self, windows: Array, deterministic: bool = True) -> Array:
         """Multi-head dot-product position pooling over embedded windows ``(..., N, E)``."""
         head_dim = self.embed_dim // self.num_heads
         emb = self.drop(windows, deterministic=deterministic)
@@ -177,34 +174,6 @@ class V2EmbeddingPredictionNetwork(nn.Module):
         weights = jnp.sum(emb_h * pos, axis=-1) * jnp.asarray(head_dim**-0.5, dtype=emb_h.dtype)
         pooled = jnp.mean(weights[..., None] * emb_h, axis=-3).reshape((*emb.shape[:-2], self.embed_dim))
         return nn.silu(self.norm(self.out_proj(pooled)))
-
-    @typechecked
-    def __call__(
-        self,
-        targets: Int[Array, "batch target"],
-        deterministic: bool = True,
-    ) -> Float[Array, "batch target_plus_1 pred_dim"]:
-        windows = _embed_sliding_windows(self.embedding, targets, self.context_size, self.blank_id)
-        return self._pool_windows(windows, deterministic=deterministic)
-
-    @typechecked
-    def init_state(
-        self,
-        batch_size: int,
-    ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
-        context = jnp.full((batch_size, self.context_size), self.blank_id, dtype=jnp.int32)
-        return self._pool_windows(self.embedding(context), deterministic=True), context
-
-    @typechecked
-    def step(
-        self,
-        token: Int[Array, "batch"],
-        state: PyTree,
-        deterministic: bool = True,
-    ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
-        prev_context: Int[Array, "batch context"] = state  # type: ignore[assignment]
-        new_context = _shift_context(prev_context, token, self.context_size)
-        return self._pool_windows(self.embedding(new_context), deterministic=deterministic), new_context
 
 
 # ---------------------------------------------------------------------------
