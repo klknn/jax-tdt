@@ -17,7 +17,7 @@ from jax_tdt.predictor import (
     V2EmbeddingPredictionNetwork,
 )
 from jax_tdt.protocols import EncoderProtocol, JoinerProtocol, PredictionNetworkProtocol
-from jax_tdt.types import Array, Float, Int, PyTree, typechecked
+from jax_tdt.types import Array, Float, Int, typechecked
 
 _DTYPE_MAP: dict[str, Any] = {"float32": jnp.float32, "bfloat16": jnp.bfloat16}
 
@@ -66,7 +66,12 @@ class TDTConfig:
 
 
 class TDTModel(nn.Module):
-    """End-to-end Token-and-Duration Transducer assembled from protocol-typed modules."""
+    """Minimal Flax container wiring protocol-typed encoder, predictor, and joiner.
+
+    Decoders and inference callers invoke ``model.encoder``, ``model.predictor``,
+    and ``model.joiner`` directly on ``params["encoder"]``, ``params["predictor"]``,
+    and ``params["joiner"]``.
+    """
 
     encoder: EncoderProtocol
     predictor: PredictionNetworkProtocol
@@ -111,110 +116,83 @@ class TDTModel(nn.Module):
         token_logits, duration_logits = self.joiner(enc_out, pred_out, deterministic=deterministic)
         return token_logits, duration_logits, enc_lengths
 
-    @typechecked
-    def encode(
-        self,
-        feats: Float[Array, "batch time feat"],
-        feat_lengths: Int[Array, "batch"],
-        deterministic: bool = True,
-    ) -> tuple[Float[Array, "batch sub_time enc_dim"], Int[Array, "batch"]]:
-        return self.encoder(feats, feat_lengths, deterministic=deterministic)
-
-    @typechecked
-    def init_pred_state(
-        self,
-        batch_size: int,
-    ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
-        return self.predictor.init_state(batch_size)
-
-    @typechecked
-    def pred_step(
-        self,
-        token: Int[Array, "batch"],
-        state: PyTree,
-        deterministic: bool = True,
-    ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
-        return self.predictor.step(token, state, deterministic=deterministic)
-
-    @typechecked
-    def join_step(
-        self,
-        enc_frame: Float[Array, "batch enc_dim"],
-        pred_vec: Float[Array, "batch pred_dim"],
-    ) -> tuple[Float[Array, "batch vocab"], Float[Array, "batch num_durations"]]:
-        return self.joiner.join_step(enc_frame, pred_vec)
-
-
-def _build_encoder(cfg: TDTConfig, dtype: Any) -> EncoderProtocol:
-    common: dict[str, Any] = dict(
-        d_model=cfg.d_model,
-        num_heads=cfg.num_heads,
-        num_layers=cfg.num_layers,
-        d_ff=cfg.d_ff,
-        conv_channels=cfg.conv_channels,
-        dropout_rate=cfg.encoder_dropout,
-        causal=cfg.causal,
-        left_context=cfg.left_context,
-        right_context=cfg.right_context,
-        subsampling_factor=cfg.subsampling_factor,
-        use_rope=cfg.use_rope,
-        dtype=dtype,
-    )
-    if cfg.encoder_type == "transformer":
-        return TransformerEncoder(**common)
-    if cfg.encoder_type == "conformer":
-        return ConformerEncoder(**common, conv_kernel_size=cfg.conv_kernel_size)
-    raise ValueError(f"Unknown encoder_type {cfg.encoder_type!r}; expected 'transformer' or 'conformer'")
-
-
-def _build_predictor(cfg: TDTConfig, dtype: Any) -> PredictionNetworkProtocol:
-    base: dict[str, Any] = dict(
-        vocab_size=cfg.vocab_size, embed_dim=cfg.pred_embed_dim, blank_id=cfg.blank_id, dtype=dtype
-    )
-    if cfg.predictor_type == "stateless":
-        return StatelessPredictionNetwork(**base, context_size=cfg.pred_context_size)
-    if cfg.predictor_type == "v2_embed":
-        return V2EmbeddingPredictionNetwork(
-            **base,
-            hidden_dim=cfg.pred_hidden_dim,
-            context_size=cfg.pred_context_size,
-            num_heads=cfg.pred_num_heads,
-            dropout_rate=cfg.pred_dropout,
-        )
-    if cfg.predictor_type == "lstm":
-        return LSTMPredictionNetwork(
-            **base,
-            hidden_dim=cfg.pred_hidden_dim,
-            num_layers=cfg.pred_num_layers,
-            dropout_rate=cfg.pred_dropout,
-        )
-    if cfg.predictor_type == "local_transformer":
-        return LocalTransformerPredictionNetwork(
-            **base,
-            hidden_dim=cfg.pred_hidden_dim,
-            num_heads=cfg.pred_num_heads,
-            num_layers=cfg.pred_num_layers,
-            d_ff=cfg.pred_d_ff,
-            left_context=cfg.pred_left_context,
-            dropout_rate=cfg.pred_dropout,
-            use_rope=cfg.use_rope,
-        )
-    raise ValueError(
-        f"Unknown predictor_type {cfg.predictor_type!r}; "
-        "expected 'stateless', 'v2_embed', 'lstm', or 'local_transformer'"
-    )
-
 
 def build_tdt_model(config: TDTConfig) -> TDTModel:
-    """Construct a :class:`TDTModel` from :class:`TDTConfig`."""
+    """Compose a :class:`TDTModel` from :class:`TDTConfig`."""
     if config.compute_dtype not in _DTYPE_MAP:
         raise ValueError(
             f"Unsupported compute_dtype {config.compute_dtype!r}; expected 'float32' or 'bfloat16'"
         )
     dtype = _DTYPE_MAP[config.compute_dtype]
+
+    enc_kwargs: dict[str, Any] = dict(
+        d_model=config.d_model,
+        num_heads=config.num_heads,
+        num_layers=config.num_layers,
+        d_ff=config.d_ff,
+        conv_channels=config.conv_channels,
+        dropout_rate=config.encoder_dropout,
+        causal=config.causal,
+        left_context=config.left_context,
+        right_context=config.right_context,
+        subsampling_factor=config.subsampling_factor,
+        use_rope=config.use_rope,
+        dtype=dtype,
+    )
+    if config.encoder_type == "transformer":
+        encoder: EncoderProtocol = TransformerEncoder(**enc_kwargs)
+    elif config.encoder_type == "conformer":
+        encoder = ConformerEncoder(**enc_kwargs, conv_kernel_size=config.conv_kernel_size)
+    else:
+        raise ValueError(
+            f"Unknown encoder_type {config.encoder_type!r}; expected 'transformer' or 'conformer'"
+        )
+
+    pred_base: dict[str, Any] = dict(
+        vocab_size=config.vocab_size,
+        embed_dim=config.pred_embed_dim,
+        blank_id=config.blank_id,
+        dtype=dtype,
+    )
+    if config.predictor_type == "stateless":
+        predictor: PredictionNetworkProtocol = StatelessPredictionNetwork(
+            **pred_base, context_size=config.pred_context_size
+        )
+    elif config.predictor_type == "v2_embed":
+        predictor = V2EmbeddingPredictionNetwork(
+            **pred_base,
+            hidden_dim=config.pred_hidden_dim,
+            context_size=config.pred_context_size,
+            num_heads=config.pred_num_heads,
+            dropout_rate=config.pred_dropout,
+        )
+    elif config.predictor_type == "lstm":
+        predictor = LSTMPredictionNetwork(
+            **pred_base,
+            hidden_dim=config.pred_hidden_dim,
+            num_layers=config.pred_num_layers,
+            dropout_rate=config.pred_dropout,
+        )
+    elif config.predictor_type == "local_transformer":
+        predictor = LocalTransformerPredictionNetwork(
+            **pred_base,
+            hidden_dim=config.pred_hidden_dim,
+            num_heads=config.pred_num_heads,
+            num_layers=config.pred_num_layers,
+            d_ff=config.pred_d_ff,
+            left_context=config.pred_left_context,
+            dropout_rate=config.pred_dropout,
+            use_rope=config.use_rope,
+        )
+    else:
+        raise ValueError(
+            f"Unknown predictor_type {config.predictor_type!r}; "
+            "expected 'stateless', 'v2_embed', 'lstm', or 'local_transformer'"
+        )
+
     return TDTModel(
-        encoder=_build_encoder(config, dtype),
-        predictor=_build_predictor(config, dtype),
+        encoder=encoder,
+        predictor=predictor,
         joiner=TDTJoiner(
             vocab_size=config.vocab_size,
             num_durations=len(config.durations),

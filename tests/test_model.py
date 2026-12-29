@@ -13,7 +13,13 @@ from jaxtyping import TypeCheckError
 
 from jax_tdt.data import CharTokenizer, GrainDataLoader, Utterance
 from jax_tdt.decoding import make_decode_fns, tdt_beam_search, tdt_greedy_decode
-from jax_tdt.encoder import ConformerEncoder, TransformerEncoder, build_attention_mask
+from jax_tdt.encoder import (
+    ConformerEncoder,
+    ConformerEncoderLayer,
+    SpeechEncoder,
+    TransformerEncoder,
+    build_attention_mask,
+)
 from jax_tdt.features import (
     FeatureConfig,
     IdentityFeatureAugment,
@@ -28,8 +34,10 @@ from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
 from jax_tdt.predictor import (
     LSTMPredictionNetwork,
     LocalTransformerPredictionNetwork,
+    MultiHeadPosPooler,
     StatelessPredictionNetwork,
     V2EmbeddingPredictionNetwork,
+    WindowedPredictionNetwork,
 )
 from jax_tdt.protocols import (
     DataLoaderProtocol,
@@ -148,24 +156,25 @@ def test_step_methods_match_full_forward() -> None:
             {"params": params}, feats, feat_lens, targets, deterministic=True
         ),
     )
+    enc_mod = cast(nn.Module, model.encoder)
+    pred_mod = cast(nn.Module, model.predictor)
+    join_mod = cast(nn.Module, model.joiner)
     enc_out, _ = cast(
         tuple[jax.Array, jax.Array],
-        model.apply(
-            {"params": params}, feats, feat_lens, deterministic=True, method=model.encode
-        ),
+        enc_mod.apply({"params": params["encoder"]}, feats, feat_lens, deterministic=True),
     )
 
     # Walk predictor via protocol init_state / step and verify exact equivalence to full forward
     pred_vec, state = cast(
         tuple[jax.Array, PyTree],
-        model.apply({"params": params}, 2, method=model.init_pred_state),
+        pred_mod.apply({"params": params["predictor"]}, 2, method="init_state"),
     )
     for u in range(targets.shape[1] + 1):
         for t in range(enc_out.shape[1]):
             tok_step, dur_step = cast(
                 tuple[jax.Array, jax.Array],
-                model.apply(
-                    {"params": params}, enc_out[:, t, :], pred_vec, method=model.join_step
+                join_mod.apply(
+                    {"params": params["joiner"]}, enc_out[:, t, :], pred_vec, method="join_step"
                 ),
             )
             np.testing.assert_allclose(
@@ -177,12 +186,12 @@ def test_step_methods_match_full_forward() -> None:
         if u < targets.shape[1]:
             pred_vec, state = cast(
                 tuple[jax.Array, PyTree],
-                model.apply(
-                    {"params": params},
+                pred_mod.apply(
+                    {"params": params["predictor"]},
                     targets[:, u],
                     state,
                     deterministic=True,
-                    method=model.pred_step,
+                    method="step",
                 ),
             )
 
@@ -298,7 +307,7 @@ def test_swappable_custom_protocol_components() -> None:
     params = model.init(rng, feats, lens, targets, deterministic=True)["params"]
     enc_out, enc_lens = cast(
         tuple[jax.Array, jax.Array],
-        model.apply({"params": params}, feats, lens, deterministic=True, method=model.encode),
+        enc.apply({"params": params["encoder"]}, feats, lens, deterministic=True),
     )
 
     decode_fns = make_decode_fns(model, params)
@@ -544,7 +553,8 @@ def test_conformer_lstm_step_equivalence_jit_grad_and_decode() -> None:
         joint_dropout=0.1,
     )
     model = build_tdt_model(cfg)
-    assert isinstance(model.encoder, ConformerEncoder)
+    assert isinstance(model.encoder, SpeechEncoder)
+    assert isinstance(model.encoder.blocks[0], ConformerEncoderLayer)
     assert isinstance(model.predictor, LSTMPredictionNetwork)
     assert isinstance(model.predictor, PredictionNetworkProtocol)
 
@@ -561,19 +571,24 @@ def test_conformer_lstm_step_equivalence_jit_grad_and_decode() -> None:
         tuple[jax.Array, jax.Array, jax.Array],
         model.apply({"params": params}, feats, feat_lens, targets, deterministic=True),
     )
+    enc_mod = cast(nn.Module, model.encoder)
+    pred_mod = cast(nn.Module, model.predictor)
+    join_mod = cast(nn.Module, model.joiner)
     enc_out, enc_lens = cast(
         tuple[jax.Array, jax.Array],
-        model.apply({"params": params}, feats, feat_lens, deterministic=True, method=model.encode),
+        enc_mod.apply({"params": params["encoder"]}, feats, feat_lens, deterministic=True),
     )
     pred_vec, state = cast(
         tuple[jax.Array, PyTree],
-        model.apply({"params": params}, 2, method=model.init_pred_state),
+        pred_mod.apply({"params": params["predictor"]}, 2, method="init_state"),
     )
     for u in range(targets.shape[1] + 1):
         for t in range(enc_out.shape[1]):
             tok_step, dur_step = cast(
                 tuple[jax.Array, jax.Array],
-                model.apply({"params": params}, enc_out[:, t, :], pred_vec, method=model.join_step),
+                join_mod.apply(
+                    {"params": params["joiner"]}, enc_out[:, t, :], pred_vec, method="join_step"
+                ),
             )
             np.testing.assert_allclose(
                 np.asarray(tok_step), np.asarray(tok_full[:, t, u, :]), rtol=1e-5, atol=1e-5
@@ -584,12 +599,12 @@ def test_conformer_lstm_step_equivalence_jit_grad_and_decode() -> None:
         if u < targets.shape[1]:
             pred_vec, state = cast(
                 tuple[jax.Array, PyTree],
-                model.apply(
-                    {"params": params},
+                pred_mod.apply(
+                    {"params": params["predictor"]},
                     targets[:, u],
                     state,
                     deterministic=True,
-                    method=model.pred_step,
+                    method="step",
                 ),
             )
 
@@ -718,18 +733,23 @@ def test_local_transformer_predictor_kv_cache_equivalence_and_grad() -> None:
         tuple[jax.Array, jax.Array, jax.Array],
         model.apply({"params": params}, feats, feat_lens, targets, deterministic=True),
     )
+    enc_mod = cast(nn.Module, model.encoder)
+    pred_mod = cast(nn.Module, model.predictor)
+    join_mod = cast(nn.Module, model.joiner)
     enc_out, enc_lens = cast(
         tuple[jax.Array, jax.Array],
-        model.apply({"params": params}, feats, feat_lens, deterministic=True, method=model.encode),
+        enc_mod.apply({"params": params["encoder"]}, feats, feat_lens, deterministic=True),
     )
     pred_vec, state = cast(
         tuple[jax.Array, PyTree],
-        model.apply({"params": params}, 2, method=model.init_pred_state),
+        pred_mod.apply({"params": params["predictor"]}, 2, method="init_state"),
     )
     for u in range(targets.shape[1] + 1):
         tok_step, dur_step = cast(
             tuple[jax.Array, jax.Array],
-            model.apply({"params": params}, enc_out[:, 0, :], pred_vec, method=model.join_step),
+            join_mod.apply(
+                {"params": params["joiner"]}, enc_out[:, 0, :], pred_vec, method="join_step"
+            ),
         )
         np.testing.assert_allclose(
             np.asarray(tok_step), np.asarray(tok_full[:, 0, u, :]), rtol=1e-4, atol=1e-4
@@ -740,12 +760,12 @@ def test_local_transformer_predictor_kv_cache_equivalence_and_grad() -> None:
         if u < targets.shape[1]:
             pred_vec, state = cast(
                 tuple[jax.Array, PyTree],
-                model.apply(
-                    {"params": params},
+                pred_mod.apply(
+                    {"params": params["predictor"]},
                     targets[:, u],
                     state,
                     deterministic=True,
-                    method=model.pred_step,
+                    method="step",
                 ),
             )
 
@@ -807,7 +827,8 @@ def test_v2_embedding_predictor_equivalence_and_hat_grad() -> None:
         hat=True,
     )
     model = build_tdt_model(cfg)
-    assert isinstance(model.predictor, V2EmbeddingPredictionNetwork)
+    assert isinstance(model.predictor, WindowedPredictionNetwork)
+    assert isinstance(model.predictor.pooler, MultiHeadPosPooler)
     assert isinstance(model.predictor, PredictionNetworkProtocol)
     assert model.hat is True
 
@@ -822,18 +843,23 @@ def test_v2_embedding_predictor_equivalence_and_hat_grad() -> None:
         tuple[jax.Array, jax.Array, jax.Array],
         model.apply({"params": params}, feats, feat_lens, targets, deterministic=True),
     )
+    enc_mod = cast(nn.Module, model.encoder)
+    pred_mod = cast(nn.Module, model.predictor)
+    join_mod = cast(nn.Module, model.joiner)
     enc_out, enc_lens = cast(
         tuple[jax.Array, jax.Array],
-        model.apply({"params": params}, feats, feat_lens, deterministic=True, method=model.encode),
+        enc_mod.apply({"params": params["encoder"]}, feats, feat_lens, deterministic=True),
     )
     pred_vec, state = cast(
         tuple[jax.Array, PyTree],
-        model.apply({"params": params}, 2, method=model.init_pred_state),
+        pred_mod.apply({"params": params["predictor"]}, 2, method="init_state"),
     )
     for u in range(targets.shape[1] + 1):
         tok_step, dur_step = cast(
             tuple[jax.Array, jax.Array],
-            model.apply({"params": params}, enc_out[:, 0, :], pred_vec, method=model.join_step),
+            join_mod.apply(
+                {"params": params["joiner"]}, enc_out[:, 0, :], pred_vec, method="join_step"
+            ),
         )
         np.testing.assert_allclose(
             np.asarray(tok_step), np.asarray(tok_full[:, 0, u, :]), rtol=1e-4, atol=1e-4
@@ -844,12 +870,12 @@ def test_v2_embedding_predictor_equivalence_and_hat_grad() -> None:
         if u < targets.shape[1]:
             pred_vec, state = cast(
                 tuple[jax.Array, PyTree],
-                model.apply(
-                    {"params": params},
+                pred_mod.apply(
+                    {"params": params["predictor"]},
                     targets[:, u],
                     state,
                     deterministic=True,
-                    method=model.pred_step,
+                    method="step",
                 ),
             )
 

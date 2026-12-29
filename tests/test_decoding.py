@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import cast
 
+import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -46,8 +47,8 @@ def test_beam_search_matches_exact_tdt_marginal_probability(hat: bool) -> None:
     params = model.init(rng, feats, feat_lens, dummy_targets, deterministic=True)["params"]
     enc_out, enc_lens = cast(
         tuple[jax.Array, jax.Array],
-        model.apply(
-            {"params": params}, feats, feat_lens, deterministic=True, method=model.encode
+        cast(nn.Module, model.encoder).apply(
+            {"params": params["encoder"]}, feats, feat_lens, deterministic=True
         ),
     )
     enc_len = int(enc_lens[0])

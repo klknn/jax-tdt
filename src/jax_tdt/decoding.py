@@ -7,11 +7,12 @@ with any encoder, stateless or stateful prediction network, and joiner.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import time
-from typing import cast
+from typing import Any, cast
 
+import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -80,17 +81,18 @@ def make_decode_fns(
     model: TDTModel,
     params: PyTree,
 ) -> TDTDecodeFns:
-    """Build JIT-compiled protocol-agnostic decoder callbacks from a ``TDTModel``."""
+    """Build JIT-compiled decoder callbacks calling predictor & joiner directly."""
+    params_map = cast(Mapping[str, Any], params)
+    pred_mod = cast(nn.Module, model.predictor)
+    join_mod = cast(nn.Module, model.joiner)
+    pred_params = params_map["predictor"]
+    join_params = params_map["joiner"]
 
     @jax.jit
     def _init_pred_state() -> tuple[Float[Array, "pred_dim"], PyTree]:
         pred_vec_b, state_b = cast(
             tuple[Array, PyTree],
-            model.apply(
-                {"params": params},
-                1,
-                method=model.init_pred_state,
-            ),
+            pred_mod.apply({"params": pred_params}, 1, method="init_state"),
         )
         return pred_vec_b[0], state_b
 
@@ -102,12 +104,12 @@ def make_decode_fns(
     ) -> tuple[Float[Array, "pred_dim"], PyTree]:
         pred_vec_b, next_state_b = cast(
             tuple[Array, PyTree],
-            model.apply(
-                {"params": params},
+            pred_mod.apply(
+                {"params": pred_params},
                 token[None],
                 state,
                 deterministic=True,
-                method=model.pred_step,
+                method="step",
             ),
         )
         return pred_vec_b[0], next_state_b
@@ -122,11 +124,11 @@ def make_decode_fns(
         enc_tiled = jnp.broadcast_to(enc_frame[None, :], (batch, enc_frame.shape[0]))
         tok_logits, dur_logits = cast(
             tuple[Array, Array],
-            model.apply(
-                {"params": params},
+            join_mod.apply(
+                {"params": join_params},
                 enc_tiled,
                 pred_vecs,
-                method=model.join_step,
+                method="join_step",
             ),
         )
         tok_lp = (
@@ -368,6 +370,8 @@ def decode_dataset(
 ) -> tuple[list[tuple[int, ...]], dict[str, float]]:
     """Encode and decode a dataset with either TDT 'beam' or 'greedy' decoding."""
     decode_fns = make_decode_fns(model, params)
+    enc_mod = cast(nn.Module, model.encoder)
+    enc_params = cast(Mapping[str, Any], params)["encoder"]
     t_start = time.time()
 
     @jax.jit
@@ -377,13 +381,7 @@ def decode_dataset(
     ) -> tuple[Float[Array, "batch sub_time enc_dim"], Int[Array, "batch"]]:
         return cast(
             tuple[Array, Array],
-            model.apply(
-                {"params": params},
-                feats,
-                lengths,
-                deterministic=True,
-                method=model.encode,
-            ),
+            enc_mod.apply({"params": enc_params}, feats, lengths, deterministic=True),
         )
 
     predictions: list[tuple[int, ...]] = []

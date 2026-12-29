@@ -25,11 +25,17 @@ from jax_tdt.decoding import (
     tdt_greedy_decode,
 )
 from jax_tdt.encoder import (
-    ConformerConvModule,
     ConformerEncoder,
     ConformerEncoderLayer,
-    Conv2dSubsampling,
+    SpeechEncoder,
     TransformerEncoder,
+    TransformerEncoderLayer,
+)
+from jax_tdt.layers import (
+    ConformerConvModule,
+    Conv2dSubsampling,
+    FeedForward,
+    MultiHeadSelfAttention,
     build_attention_mask,
     subsampled_lengths,
 )
@@ -56,10 +62,13 @@ from jax_tdt.loss import hat_token_log_probs, tdt_loss
 from jax_tdt.metrics import ErrorRateResult, compute_cer, compute_wer
 from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
 from jax_tdt.predictor import (
+    ConcatPooler,
     LSTMPredictionNetwork,
     LocalTransformerPredictionNetwork,
+    MultiHeadPosPooler,
     StatelessPredictionNetwork,
     V2EmbeddingPredictionNetwork,
+    WindowedPredictionNetwork,
 )
 from jax_tdt.protocols import (
     DataLoaderProtocol,
@@ -79,6 +88,7 @@ __all__ = [
     "Batch",
     "BeamHypothesis",
     "CharTokenizer",
+    "ConcatPooler",
     "ConformerConvModule",
     "ConformerEncoder",
     "ConformerEncoderLayer",
@@ -90,6 +100,7 @@ __all__ = [
     "FeatureAugmentProtocol",
     "FeatureConfig",
     "FeatureExtractorProtocol",
+    "FeedForward",
     "GrainDataLoader",
     "GrainLibriSpeechDataLoader",
     "IdentityFeatureAugment",
@@ -101,9 +112,12 @@ __all__ = [
     "LoadedCheckpoint",
     "LocalTransformerPredictionNetwork",
     "LogMelFeatureExtractor",
+    "MultiHeadPosPooler",
+    "MultiHeadSelfAttention",
     "PredictionNetworkProtocol",
     "SentencePieceTokenizer",
     "SpecAugment",
+    "SpeechEncoder",
     "SpeedPerturbAugment",
     "StatelessPredictionNetwork",
     "TDTConfig",
@@ -113,10 +127,12 @@ __all__ = [
     "TensorBoardLogger",
     "TokenizerProtocol",
     "TransformerEncoder",
+    "TransformerEncoderLayer",
     "Utterance",
     "UtteranceDataSource",
     "V2EmbeddingPredictionNetwork",
     "WaveformAugmentProtocol",
+    "WindowedPredictionNetwork",
     "apply_rope",
     "build_attention_mask",
     "build_tdt_model",
