@@ -705,46 +705,58 @@ def decode_dataset(
     else:
         raise ValueError(f"Unknown decode mode {mode!r}; expected 'greedy' or 'beam'")
 
-    predictions: list[tuple[int, ...]] = []
+    n_utts = len(feats_list)
+    predictions: list[tuple[int, ...]] = [() for _ in range(n_utts)]
     total_steps = 0
     total_enc_frames = 0
     total_dur_counts: dict[int, int] = {d: 0 for d in model.durations}
-    batch_size = encode_batch_size if mode == "greedy" else min(encode_batch_size, 8)
+    batch_size = encode_batch_size if mode == "greedy" else min(encode_batch_size, 16)
+    pad_bsz = min(batch_size, max(n_utts, 1))
+    order = sorted(range(n_utts), key=lambda idx: feats_list[idx].shape[0])
+    done = 0
 
-    for start in range(0, len(feats_list), batch_size):
-        chunk = feats_list[start : start + batch_size]
-        bsz = len(chunk)
-        feat_dim = chunk[0].shape[1]
-        t_max = max(f.shape[0] for f in chunk)
-        padded_t = ((t_max + 63) // 64) * 64
+    def _bucket_t(t_max: int) -> int:
+        for b in (64, 256, 512, 768, 1024, 1536, 2048, 3072, 4096):
+            if t_max <= b:
+                return b
+        return ((t_max + 511) // 512) * 512
 
-        feats_np = np.zeros((bsz, padded_t, feat_dim), dtype=np.float32)
-        lens_np = np.zeros((bsz,), dtype=np.int32)
-        for i, f in enumerate(chunk):
+    for start in range(0, n_utts, batch_size):
+        chunk_idx = order[start : start + batch_size]
+        bsz = len(chunk_idx)
+        feat_dim = feats_list[chunk_idx[0]].shape[1]
+        t_max = max(feats_list[idx].shape[0] for idx in chunk_idx)
+        padded_t = _bucket_t(t_max)
+
+        feats_np = np.zeros((pad_bsz, padded_t, feat_dim), dtype=np.float32)
+        lens_np = np.zeros((pad_bsz,), dtype=np.int32)
+        for i, idx in enumerate(chunk_idx):
+            f = feats_list[idx]
             feats_np[i, : f.shape[0], :] = f
             lens_np[i] = f.shape[0]
 
         enc_out, enc_lens = encode_fn(jnp.asarray(feats_np), jnp.asarray(lens_np))
-        enc_lens_np = np.asarray(enc_lens)
+        enc_lens_np = np.asarray(enc_lens)[:bsz]
         total_enc_frames += int(np.sum(enc_lens_np))
 
         if greedy_batch_fn is not None:
             tok_b, len_b, _, steps_b, dcnt_b = greedy_batch_fn(enc_out, enc_lens)
             tok_np, len_np, steps_np, dcnt_np = jax.device_get((tok_b, len_b, steps_b, dcnt_b))
-            total_steps += int(np.sum(steps_np))
+            total_steps += int(np.sum(steps_np[:bsz]))
             for k, d in enumerate(model.durations):
-                total_dur_counts[d] += int(np.sum(dcnt_np[:, k]))
-            for i in range(bsz):
-                predictions.append(tuple(int(x) for x in tok_np[i, : int(len_np[i])]))
+                total_dur_counts[d] += int(np.sum(dcnt_np[:bsz, k]))
+            for i, idx in enumerate(chunk_idx):
+                predictions[idx] = tuple(int(x) for x in tok_np[i, : int(len_np[i])])
         else:
             assert beam_batch_fn is not None
             tok_b, len_b, _ = beam_batch_fn(enc_out, enc_lens)
             tok_np, len_np = jax.device_get((tok_b, len_b))
-            for i in range(bsz):
-                predictions.append(tuple(int(x) for x in tok_np[i, 0, : int(len_np[i, 0])]))
+            for i, idx in enumerate(chunk_idx):
+                predictions[idx] = tuple(int(x) for x in tok_np[i, 0, : int(len_np[i, 0])])
 
+        done += bsz
         if on_progress is not None:
-            on_progress(len(predictions), len(feats_list), time.time() - t_start)
+            on_progress(done, n_utts, time.time() - t_start)
 
     stats: dict[str, float] = {
         "enc_frames": float(total_enc_frames),
