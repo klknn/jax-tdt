@@ -1,6 +1,8 @@
-"""Flax Linen Transformer Encoder with Conv2D subsampling, RoPE, and streaming causal/local attention."""
+"""Flax Linen Transformer and Conformer Encoders with Conv2D subsampling, RoPE, and streaming causality."""
 
 from __future__ import annotations
+
+from typing import Any
 
 import flax.linen as nn
 import jax
@@ -10,11 +12,20 @@ from jax_tdt.types import Array, Bool, Float, Int, typechecked
 
 
 @typechecked
-def subsampled_lengths(lengths: Int[Array, "batch"]) -> Int[Array, "batch"]:
-    """Compute output frame lengths after two stride-2 convolutions (4x reduction)."""
-    l1 = (lengths + 1) // 2
-    l2 = (l1 + 1) // 2
-    return l2
+def subsampled_lengths(
+    lengths: Int[Array, "batch"],
+    subsampling_factor: int = 4,
+) -> Int[Array, "batch"]:
+    """Compute output frame lengths after 2 (4x) or 3 (8x) stride-2 convolutions."""
+    if subsampling_factor not in (4, 8):
+        raise ValueError(
+            f"subsampling_factor must be 4 or 8, got {subsampling_factor}"
+        )
+    out = (lengths + 1) // 2
+    out = (out + 1) // 2
+    if subsampling_factor == 8:
+        out = (out + 1) // 2
+    return out
 
 
 @typechecked
@@ -80,7 +91,7 @@ def _apply_rope(
 
 
 class Conv2dSubsampling(nn.Module):
-    """2-layer Conv2D subsampling stem with 4x time and frequency reduction.
+    """2-layer (4x) or 3-layer (8x) Conv2D subsampling stem.
 
     When ``causal=True``, time-axis convolutions use strictly left-only padding
     ``((2, 0), (1, 1))`` so output frame ``t`` never depends on future input
@@ -91,6 +102,8 @@ class Conv2dSubsampling(nn.Module):
     conv_channels: int = 64
     dropout_rate: float = 0.1
     causal: bool = False
+    subsampling_factor: int = 4
+    dtype: Any = jnp.float32
 
     @nn.compact
     @typechecked
@@ -100,7 +113,11 @@ class Conv2dSubsampling(nn.Module):
         lengths: Int[Array, "batch"],
         deterministic: bool = True,
     ) -> tuple[Float[Array, "batch sub_time d_model"], Int[Array, "batch"]]:
-        x = feats[:, :, :, None]  # (B, T, F, 1)
+        if self.subsampling_factor not in (4, 8):
+            raise ValueError(
+                f"subsampling_factor must be 4 or 8, got {self.subsampling_factor}"
+            )
+        x = feats.astype(self.dtype)[:, :, :, None]  # (B, T, F, 1)
         conv_padding: str | tuple[tuple[int, int], tuple[int, int]] = (
             ((2, 0), (1, 1)) if self.causal else "SAME"
         )
@@ -110,6 +127,8 @@ class Conv2dSubsampling(nn.Module):
             kernel_size=(3, 3),
             strides=(2, 2),
             padding=conv_padding,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
             name="conv1",
         )(x)
         x = nn.gelu(x)
@@ -119,17 +138,38 @@ class Conv2dSubsampling(nn.Module):
             kernel_size=(3, 3),
             strides=(2, 2),
             padding=conv_padding,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
             name="conv2",
         )(x)
         x = nn.gelu(x)
 
+        if self.subsampling_factor == 8:
+            x = nn.Conv(
+                features=self.conv_channels,
+                kernel_size=(3, 3),
+                strides=(2, 2),
+                padding=conv_padding,
+                dtype=self.dtype,
+                param_dtype=jnp.float32,
+                name="conv3",
+            )(x)
+            x = nn.gelu(x)
+
         batch, sub_t, sub_f, channels = x.shape
         x = x.reshape((batch, sub_t, sub_f * channels))
-        x = nn.Dense(features=self.d_model, name="out_proj")(x)
-        x = nn.LayerNorm(name="out_norm")(x)
+        x = nn.Dense(
+            features=self.d_model,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="out_proj",
+        )(x)
+        x = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="out_norm")(x)
         x = nn.Dropout(rate=self.dropout_rate)(x, deterministic=deterministic)
 
-        out_lengths = subsampled_lengths(lengths)
+        out_lengths = subsampled_lengths(
+            lengths, subsampling_factor=self.subsampling_factor
+        )
         return x, out_lengths
 
 
@@ -142,6 +182,7 @@ class RoPEMultiHeadAttention(nn.Module):
     causal: bool = False
     left_context: int | None = None
     right_context: int | None = None
+    dtype: Any = jnp.float32
 
     @nn.compact
     @typechecked
@@ -158,7 +199,13 @@ class RoPEMultiHeadAttention(nn.Module):
         head_dim = self.d_model // self.num_heads
         batch, seq_len, _ = x.shape
 
-        qkv = nn.Dense(features=3 * self.d_model, use_bias=False, name="qkv_proj")(x)
+        qkv = nn.Dense(
+            features=3 * self.d_model,
+            use_bias=False,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="qkv_proj",
+        )(x)
         qkv = qkv.reshape((batch, seq_len, 3, self.num_heads, head_dim))
         q = qkv[:, :, 0, :, :]
         k = qkv[:, :, 1, :, :]
@@ -167,8 +214,8 @@ class RoPEMultiHeadAttention(nn.Module):
         q = _apply_rope(q)
         k = _apply_rope(k)
 
-        scale = 1.0 / jnp.sqrt(jnp.array(head_dim, dtype=x.dtype))
-        scores = jnp.einsum("bthd,bshd->bhts", q, k) * scale
+        scale = jnp.asarray(1.0 / (head_dim**0.5), dtype=jnp.float32)
+        scores = jnp.einsum("bthd,bshd->bhts", q, k, preferred_element_type=jnp.float32) * scale
 
         attn_mask = build_attention_mask(
             padding_mask=padding_mask,
@@ -176,16 +223,21 @@ class RoPEMultiHeadAttention(nn.Module):
             left_context=self.left_context,
             right_context=self.right_context,
         )
-        scores = jnp.where(attn_mask, scores, jnp.array(-1e9, dtype=scores.dtype))
+        scores = jnp.where(attn_mask, scores, jnp.array(-1e9, dtype=jnp.float32))
 
-        attn_weights = jax.nn.softmax(scores, axis=-1)
+        attn_weights = jax.nn.softmax(scores, axis=-1).astype(self.dtype)
         attn_weights = nn.Dropout(rate=self.dropout_rate)(
             attn_weights, deterministic=deterministic
         )
 
         context = jnp.einsum("bhts,bshd->bthd", attn_weights, v)
         context = context.reshape((batch, seq_len, self.d_model))
-        out = nn.Dense(features=self.d_model, name="out_proj")(context)
+        out = nn.Dense(
+            features=self.d_model,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="out_proj",
+        )(context)
         return out
 
 
@@ -199,6 +251,7 @@ class TransformerEncoderLayer(nn.Module):
     causal: bool = False
     left_context: int | None = None
     right_context: int | None = None
+    dtype: Any = jnp.float32
 
     @nn.compact
     @typechecked
@@ -209,7 +262,7 @@ class TransformerEncoderLayer(nn.Module):
         deterministic: bool = True,
     ) -> Float[Array, "batch time d_model"]:
         # Self-attention sublayer
-        h = nn.LayerNorm(name="attn_norm")(x)
+        h = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="attn_norm")(x)
         h = RoPEMultiHeadAttention(
             d_model=self.d_model,
             num_heads=self.num_heads,
@@ -217,26 +270,37 @@ class TransformerEncoderLayer(nn.Module):
             causal=self.causal,
             left_context=self.left_context,
             right_context=self.right_context,
+            dtype=self.dtype,
             name="self_attn",
         )(h, padding_mask=padding_mask, deterministic=deterministic)
         h = nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
         x = x + h
 
         # Feed-forward sublayer
-        h = nn.LayerNorm(name="ffn_norm")(x)
-        h = nn.Dense(features=self.d_ff, name="ffn_in")(h)
+        h = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="ffn_norm")(x)
+        h = nn.Dense(
+            features=self.d_ff,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="ffn_in",
+        )(h)
         h = nn.gelu(h)
         h = nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
-        h = nn.Dense(features=self.d_model, name="ffn_out")(h)
+        h = nn.Dense(
+            features=self.d_model,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="ffn_out",
+        )(h)
         h = nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
         x = x + h
 
-        x = jnp.where(padding_mask[:, :, None], x, 0.0)
+        x = jnp.where(padding_mask[:, :, None], x, jnp.zeros((), dtype=x.dtype))
         return x
 
 
 class TransformerEncoder(nn.Module):
-    """Speech Transformer Encoder with 4x Conv2D subsampling and optional streaming mode.
+    """Speech Transformer Encoder with 4x/8x Conv2D subsampling and optional streaming mode.
 
     Setting ``causal=True`` and ``left_context=<frames>`` makes both the Conv2D
     subsampling stem and every self-attention block strictly causal and local.
@@ -251,6 +315,8 @@ class TransformerEncoder(nn.Module):
     causal: bool = False
     left_context: int | None = None
     right_context: int | None = None
+    subsampling_factor: int = 4
+    dtype: Any = jnp.float32
 
     @nn.compact
     @typechecked
@@ -265,12 +331,14 @@ class TransformerEncoder(nn.Module):
             conv_channels=self.conv_channels,
             dropout_rate=self.dropout_rate,
             causal=self.causal,
+            subsampling_factor=self.subsampling_factor,
+            dtype=self.dtype,
             name="subsampling",
         )(feats, feat_lengths, deterministic=deterministic)
 
         sub_t = x.shape[1]
         padding_mask = jnp.arange(sub_t)[None, :] < enc_lengths[:, None]
-        x = jnp.where(padding_mask[:, :, None], x, 0.0)
+        x = jnp.where(padding_mask[:, :, None], x, jnp.zeros((), dtype=x.dtype))
 
         for i in range(self.num_layers):
             x = TransformerEncoderLayer(
@@ -281,9 +349,220 @@ class TransformerEncoder(nn.Module):
                 causal=self.causal,
                 left_context=self.left_context,
                 right_context=self.right_context,
+                dtype=self.dtype,
                 name=f"layer_{i}",
             )(x, padding_mask=padding_mask, deterministic=deterministic)
 
-        x = nn.LayerNorm(name="final_norm")(x)
-        x = jnp.where(padding_mask[:, :, None], x, 0.0)
+        x = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="final_norm")(x)
+        x = jnp.where(padding_mask[:, :, None], x, jnp.zeros((), dtype=x.dtype))
+        return x, enc_lengths
+
+
+class ConformerConvModule(nn.Module):
+    """Conformer convolution module with GLU and optional strict causal depthwise conv."""
+
+    d_model: int
+    kernel_size: int = 15
+    dropout_rate: float = 0.1
+    causal: bool = False
+    dtype: Any = jnp.float32
+
+    @nn.compact
+    @typechecked
+    def __call__(
+        self,
+        x: Float[Array, "batch time d_model"],
+        padding_mask: Bool[Array, "batch time"],
+        deterministic: bool = True,
+    ) -> Float[Array, "batch time d_model"]:
+        if not self.causal and self.kernel_size % 2 == 0:
+            raise ValueError(
+                f"Non-causal ConformerConvModule requires odd kernel_size, got {self.kernel_size}"
+            )
+
+        h = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="norm")(x)
+        h = nn.Dense(
+            features=2 * self.d_model,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="pw_conv1",
+        )(h)
+        a, b = jnp.split(h, 2, axis=-1)
+        h = a * jax.nn.sigmoid(b)
+        h = jnp.where(padding_mask[:, :, None], h, jnp.zeros((), dtype=h.dtype))
+
+        conv_padding: str | tuple[tuple[int, int]] = (
+            ((self.kernel_size - 1, 0),) if self.causal else "SAME"
+        )
+        h = nn.Conv(
+            features=self.d_model,
+            kernel_size=(self.kernel_size,),
+            padding=conv_padding,
+            feature_group_count=self.d_model,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="dw_conv",
+        )(h)
+        h = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="conv_norm")(h)
+        h = nn.silu(h)
+        h = nn.Dense(
+            features=self.d_model,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="pw_conv2",
+        )(h)
+        h = nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
+        return h
+
+
+class ConformerEncoderLayer(nn.Module):
+    """Macaron-style Conformer block supporting strict causal streaming and local attention."""
+
+    d_model: int
+    num_heads: int
+    d_ff: int
+    conv_kernel_size: int = 15
+    dropout_rate: float = 0.1
+    causal: bool = False
+    left_context: int | None = None
+    right_context: int | None = None
+    dtype: Any = jnp.float32
+
+    @nn.compact
+    @typechecked
+    def __call__(
+        self,
+        x: Float[Array, "batch time d_model"],
+        padding_mask: Bool[Array, "batch time"],
+        deterministic: bool = True,
+    ) -> Float[Array, "batch time d_model"]:
+        # 1. First half-step feed-forward module
+        h = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="ffn1_norm")(x)
+        h = nn.Dense(
+            features=self.d_ff,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="ffn1_in",
+        )(h)
+        h = nn.silu(h)
+        h = nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
+        h = nn.Dense(
+            features=self.d_model,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="ffn1_out",
+        )(h)
+        h = nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
+        x = x + jnp.asarray(0.5, dtype=x.dtype) * h
+
+        # 2. Multi-head self-attention module
+        h = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="attn_norm")(x)
+        h = RoPEMultiHeadAttention(
+            d_model=self.d_model,
+            num_heads=self.num_heads,
+            dropout_rate=self.dropout_rate,
+            causal=self.causal,
+            left_context=self.left_context,
+            right_context=self.right_context,
+            dtype=self.dtype,
+            name="self_attn",
+        )(h, padding_mask=padding_mask, deterministic=deterministic)
+        h = nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
+        x = x + h
+
+        # 3. Convolution module
+        h = ConformerConvModule(
+            d_model=self.d_model,
+            kernel_size=self.conv_kernel_size,
+            dropout_rate=self.dropout_rate,
+            causal=self.causal,
+            dtype=self.dtype,
+            name="conv_module",
+        )(x, padding_mask=padding_mask, deterministic=deterministic)
+        x = x + h
+
+        # 4. Second half-step feed-forward module
+        h = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="ffn2_norm")(x)
+        h = nn.Dense(
+            features=self.d_ff,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="ffn2_in",
+        )(h)
+        h = nn.silu(h)
+        h = nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
+        h = nn.Dense(
+            features=self.d_model,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="ffn2_out",
+        )(h)
+        h = nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
+        x = x + jnp.asarray(0.5, dtype=x.dtype) * h
+
+        # 5. Final block LayerNorm and padding mask
+        x = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="out_norm")(x)
+        x = jnp.where(padding_mask[:, :, None], x, jnp.zeros((), dtype=x.dtype))
+        return x
+
+
+class ConformerEncoder(nn.Module):
+    """Speech Conformer Encoder with 4x/8x Conv2D subsampling and optional streaming causality.
+
+    Satisfies :class:`jax_tdt.protocols.EncoderProtocol`. Setting ``causal=True``
+    makes Conv2D subsampling, RoPE self-attention, and every depthwise convolution
+    strictly causal (zero future leakage).
+    """
+
+    d_model: int = 256
+    num_heads: int = 4
+    num_layers: int = 8
+    d_ff: int = 1024
+    conv_channels: int = 64
+    conv_kernel_size: int = 15
+    dropout_rate: float = 0.1
+    causal: bool = False
+    left_context: int | None = None
+    right_context: int | None = None
+    subsampling_factor: int = 4
+    dtype: Any = jnp.float32
+
+    @nn.compact
+    @typechecked
+    def __call__(
+        self,
+        feats: Float[Array, "batch time feat"],
+        feat_lengths: Int[Array, "batch"],
+        deterministic: bool = True,
+    ) -> tuple[Float[Array, "batch sub_time d_model"], Int[Array, "batch"]]:
+        x, enc_lengths = Conv2dSubsampling(
+            d_model=self.d_model,
+            conv_channels=self.conv_channels,
+            dropout_rate=self.dropout_rate,
+            causal=self.causal,
+            subsampling_factor=self.subsampling_factor,
+            dtype=self.dtype,
+            name="subsampling",
+        )(feats, feat_lengths, deterministic=deterministic)
+
+        sub_t = x.shape[1]
+        padding_mask = jnp.arange(sub_t)[None, :] < enc_lengths[:, None]
+        x = jnp.where(padding_mask[:, :, None], x, jnp.zeros((), dtype=x.dtype))
+
+        for i in range(self.num_layers):
+            x = ConformerEncoderLayer(
+                d_model=self.d_model,
+                num_heads=self.num_heads,
+                d_ff=self.d_ff,
+                conv_kernel_size=self.conv_kernel_size,
+                dropout_rate=self.dropout_rate,
+                causal=self.causal,
+                left_context=self.left_context,
+                right_context=self.right_context,
+                dtype=self.dtype,
+                name=f"layer_{i}",
+            )(x, padding_mask=padding_mask, deterministic=deterministic)
+
+        x = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="final_norm")(x)
+        x = jnp.where(padding_mask[:, :, None], x, jnp.zeros((), dtype=x.dtype))
         return x, enc_lengths

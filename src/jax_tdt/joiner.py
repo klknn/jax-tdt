@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import flax.linen as nn
+import jax.numpy as jnp
 
 from jax_tdt.types import Array, Float, typechecked
 
@@ -14,13 +17,34 @@ class TDTJoiner(nn.Module):
     num_durations: int
     joint_dim: int = 256
     dropout_rate: float = 0.1
+    dtype: Any = jnp.float32
 
     def setup(self) -> None:
-        self.enc_proj = nn.Dense(features=self.joint_dim, name="enc_proj")
-        self.pred_proj = nn.Dense(features=self.joint_dim, name="pred_proj")
+        self.enc_proj = nn.Dense(
+            features=self.joint_dim,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="enc_proj",
+        )
+        self.pred_proj = nn.Dense(
+            features=self.joint_dim,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="pred_proj",
+        )
         self.dropout = nn.Dropout(rate=self.dropout_rate)
-        self.token_head = nn.Dense(features=self.vocab_size, name="token_head")
-        self.duration_head = nn.Dense(features=self.num_durations, name="duration_head")
+        self.token_head = nn.Dense(
+            features=self.vocab_size,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="token_head",
+        )
+        self.duration_head = nn.Dense(
+            features=self.num_durations,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="duration_head",
+        )
 
     @typechecked
     def __call__(

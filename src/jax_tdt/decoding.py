@@ -128,9 +128,9 @@ def make_decode_fns(
                 method=model.join_step,
             ),
         )
-        return jax.nn.log_softmax(tok_logits, axis=-1), jax.nn.log_softmax(
-            dur_logits, axis=-1
-        )
+        return jax.nn.log_softmax(
+            tok_logits.astype(jnp.float32), axis=-1
+        ), jax.nn.log_softmax(dur_logits.astype(jnp.float32), axis=-1)
 
     return TDTDecodeFns(
         init_pred_state=_init_pred_state,

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import flax.linen as nn
+import jax.numpy as jnp
 
-from jax_tdt.encoder import TransformerEncoder
+from jax_tdt.encoder import ConformerEncoder, TransformerEncoder
 from jax_tdt.joiner import TDTJoiner
-from jax_tdt.predictor import StatelessPredictionNetwork
+from jax_tdt.predictor import LSTMPredictionNetwork, StatelessPredictionNetwork
 from jax_tdt.protocols import EncoderProtocol, JoinerProtocol, PredictionNetworkProtocol
 from jax_tdt.types import Array, Float, Int, PyTree, typechecked
 
@@ -21,24 +23,34 @@ class TDTConfig:
     blank_id: int = 0
     durations: tuple[int, ...] = (0, 1, 2, 3, 4)
 
-    # Transformer encoder
+    # Acoustic encoder ("transformer" or "conformer")
+    encoder_type: str = "transformer"
     d_model: int = 192
     num_heads: int = 4
     num_layers: int = 6
     d_ff: int = 768
     conv_channels: int = 64
+    conv_kernel_size: int = 15
+    subsampling_factor: int = 4
     encoder_dropout: float = 0.15
     causal: bool = False
     left_context: int | None = None
     right_context: int | None = None
 
-    # Stateless (embedding-only) prediction network
+    # Prediction network ("stateless" or "lstm")
+    predictor_type: str = "stateless"
     pred_embed_dim: int = 64
     pred_context_size: int = 2
+    pred_hidden_dim: int = 320
+    pred_num_layers: int = 2
+    pred_dropout: float = 0.1
 
     # Joint network
     joint_dim: int = 256
     joint_dropout: float = 0.15
+
+    # Compute precision ("float32" or "bfloat16"; params & loss remain float32)
+    compute_dtype: str = "float32"
 
 
 class TDTModel(nn.Module):
@@ -131,30 +143,82 @@ class TDTModel(nn.Module):
         return self.joiner.join_step(enc_frame, pred_vec)
 
 
+def _resolve_compute_dtype(name: str) -> Any:
+    if name == "float32":
+        return jnp.float32
+    if name == "bfloat16":
+        return jnp.bfloat16
+    raise ValueError(f"Unsupported compute_dtype {name!r}; expected 'float32' or 'bfloat16'")
+
+
 def build_tdt_model(config: TDTConfig) -> TDTModel:
-    """Construct the default Transformer + Stateless Predictor + TDTJoiner model."""
-    encoder = TransformerEncoder(
-        d_model=config.d_model,
-        num_heads=config.num_heads,
-        num_layers=config.num_layers,
-        d_ff=config.d_ff,
-        conv_channels=config.conv_channels,
-        dropout_rate=config.encoder_dropout,
-        causal=config.causal,
-        left_context=config.left_context,
-        right_context=config.right_context,
-    )
-    predictor = StatelessPredictionNetwork(
-        vocab_size=config.vocab_size,
-        embed_dim=config.pred_embed_dim,
-        context_size=config.pred_context_size,
-        blank_id=config.blank_id,
-    )
+    """Construct a TDTModel with configured encoder (transformer/conformer) and predictor (stateless/lstm)."""
+    dtype = _resolve_compute_dtype(config.compute_dtype)
+    encoder: EncoderProtocol
+    if config.encoder_type == "transformer":
+        encoder = TransformerEncoder(
+            d_model=config.d_model,
+            num_heads=config.num_heads,
+            num_layers=config.num_layers,
+            d_ff=config.d_ff,
+            conv_channels=config.conv_channels,
+            dropout_rate=config.encoder_dropout,
+            causal=config.causal,
+            left_context=config.left_context,
+            right_context=config.right_context,
+            subsampling_factor=config.subsampling_factor,
+            dtype=dtype,
+        )
+    elif config.encoder_type == "conformer":
+        encoder = ConformerEncoder(
+            d_model=config.d_model,
+            num_heads=config.num_heads,
+            num_layers=config.num_layers,
+            d_ff=config.d_ff,
+            conv_channels=config.conv_channels,
+            conv_kernel_size=config.conv_kernel_size,
+            dropout_rate=config.encoder_dropout,
+            causal=config.causal,
+            left_context=config.left_context,
+            right_context=config.right_context,
+            subsampling_factor=config.subsampling_factor,
+            dtype=dtype,
+        )
+    else:
+        raise ValueError(
+            f"Unknown encoder_type {config.encoder_type!r}; expected 'transformer' or 'conformer'"
+        )
+
+    predictor: PredictionNetworkProtocol
+    if config.predictor_type == "stateless":
+        predictor = StatelessPredictionNetwork(
+            vocab_size=config.vocab_size,
+            embed_dim=config.pred_embed_dim,
+            context_size=config.pred_context_size,
+            blank_id=config.blank_id,
+            dtype=dtype,
+        )
+    elif config.predictor_type == "lstm":
+        predictor = LSTMPredictionNetwork(
+            vocab_size=config.vocab_size,
+            embed_dim=config.pred_embed_dim,
+            hidden_dim=config.pred_hidden_dim,
+            num_layers=config.pred_num_layers,
+            dropout_rate=config.pred_dropout,
+            blank_id=config.blank_id,
+            dtype=dtype,
+        )
+    else:
+        raise ValueError(
+            f"Unknown predictor_type {config.predictor_type!r}; expected 'stateless' or 'lstm'"
+        )
+
     joiner = TDTJoiner(
         vocab_size=config.vocab_size,
         num_durations=len(config.durations),
         joint_dim=config.joint_dim,
         dropout_rate=config.joint_dropout,
+        dtype=dtype,
     )
     return TDTModel(
         encoder=encoder,

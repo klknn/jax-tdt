@@ -13,7 +13,7 @@ from jaxtyping import TypeCheckError
 
 from jax_tdt.data import CharTokenizer, GrainDataLoader, Utterance
 from jax_tdt.decoding import make_decode_fns, tdt_beam_search, tdt_greedy_decode
-from jax_tdt.encoder import TransformerEncoder, build_attention_mask
+from jax_tdt.encoder import ConformerEncoder, TransformerEncoder, build_attention_mask
 from jax_tdt.features import (
     FeatureConfig,
     IdentityFeatureAugment,
@@ -25,7 +25,7 @@ from jax_tdt.features import (
 from jax_tdt.joiner import TDTJoiner
 from jax_tdt.loss import tdt_loss
 from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
-from jax_tdt.predictor import StatelessPredictionNetwork
+from jax_tdt.predictor import LSTMPredictionNetwork, StatelessPredictionNetwork
 from jax_tdt.protocols import (
     DataLoaderProtocol,
     EncoderProtocol,
@@ -458,3 +458,212 @@ def test_transformer_encoder_strict_causality_and_locality() -> None:
         atol=1e-5,
     )
     assert not np.allclose(np.asarray(out_ref[:, :5, :]), np.asarray(out_past[:, :5, :]))
+
+
+def test_conformer_encoder_strict_causality_and_locality() -> None:
+    enc = ConformerEncoder(
+        d_model=32,
+        num_heads=4,
+        num_layers=2,
+        d_ff=64,
+        conv_channels=16,
+        conv_kernel_size=3,
+        dropout_rate=0.0,
+        causal=True,
+        left_context=2,
+    )
+    assert isinstance(enc, EncoderProtocol)
+    rng = jax.random.PRNGKey(321)
+    # 80 raw frames -> 20 subsampled frames
+    feats = jax.random.normal(rng, (1, 80, 16), dtype=jnp.float32)
+    lens = jnp.array([80], dtype=jnp.int32)
+    params = enc.init(rng, feats, lens, deterministic=True)["params"]
+
+    out_ref, enc_lens = cast(
+        tuple[jax.Array, jax.Array],
+        enc.apply({"params": params}, feats, lens, deterministic=True),
+    )
+    assert int(enc_lens[0]) == 20
+
+    # 1. Strict causality: perturbing raw frames [32..79] must not affect subsampled frames [0..7]
+    feats_future = feats.at[:, 32:, :].set(99.0)
+    out_future, _ = cast(
+        tuple[jax.Array, jax.Array],
+        enc.apply({"params": params}, feats_future, lens, deterministic=True),
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_ref[:, :8, :]),
+        np.asarray(out_future[:, :8, :]),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    assert not np.allclose(np.asarray(out_ref[:, 8:, :]), np.asarray(out_future[:, 8:, :]))
+
+    # 2. Strict locality: per layer receptive field is left_context (2) + (conv_kernel_size - 1) (2) = 4.
+    #    Over 2 layers, frame 19 depends on subsampled frames [11..19], raw frames >= 4*11 - 6 = 38.
+    feats_past = feats.at[:, :20, :].set(-99.0)
+    out_past, _ = cast(
+        tuple[jax.Array, jax.Array],
+        enc.apply({"params": params}, feats_past, lens, deterministic=True),
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_ref[:, 19:, :]),
+        np.asarray(out_past[:, 19:, :]),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    assert not np.allclose(np.asarray(out_ref[:, :5, :]), np.asarray(out_past[:, :5, :]))
+
+
+def test_conformer_lstm_step_equivalence_jit_grad_and_decode() -> None:
+    cfg = TDTConfig(
+        vocab_size=28,
+        blank_id=0,
+        durations=(0, 1, 2, 3, 4),
+        encoder_type="conformer",
+        d_model=32,
+        num_heads=4,
+        num_layers=2,
+        d_ff=64,
+        conv_channels=16,
+        conv_kernel_size=5,
+        encoder_dropout=0.1,
+        causal=True,
+        left_context=4,
+        predictor_type="lstm",
+        pred_embed_dim=16,
+        pred_hidden_dim=32,
+        pred_num_layers=2,
+        pred_dropout=0.1,
+        joint_dim=32,
+        joint_dropout=0.1,
+    )
+    model = build_tdt_model(cfg)
+    assert isinstance(model.encoder, ConformerEncoder)
+    assert isinstance(model.predictor, LSTMPredictionNetwork)
+    assert isinstance(model.predictor, PredictionNetworkProtocol)
+
+    rng = jax.random.PRNGKey(77)
+    feats = jax.random.normal(rng, (2, 32, 80), dtype=jnp.float32)
+    feat_lens = jnp.array([32, 24], dtype=jnp.int32)
+    targets = jnp.array([[3, 7, 12], [5, 1, 9]], dtype=jnp.int32)
+    tgt_lens = jnp.array([3, 2], dtype=jnp.int32)
+
+    params = model.init(rng, feats, feat_lens, targets, deterministic=True)["params"]
+
+    # 1. Step-by-step LSTM decoding must match full-sequence training forward exactly
+    tok_full, dur_full, _ = cast(
+        tuple[jax.Array, jax.Array, jax.Array],
+        model.apply({"params": params}, feats, feat_lens, targets, deterministic=True),
+    )
+    enc_out, enc_lens = cast(
+        tuple[jax.Array, jax.Array],
+        model.apply({"params": params}, feats, feat_lens, deterministic=True, method=model.encode),
+    )
+    pred_vec, state = cast(
+        tuple[jax.Array, PyTree],
+        model.apply({"params": params}, 2, method=model.init_pred_state),
+    )
+    for u in range(targets.shape[1] + 1):
+        for t in range(enc_out.shape[1]):
+            tok_step, dur_step = cast(
+                tuple[jax.Array, jax.Array],
+                model.apply({"params": params}, enc_out[:, t, :], pred_vec, method=model.join_step),
+            )
+            np.testing.assert_allclose(
+                np.asarray(tok_step), np.asarray(tok_full[:, t, u, :]), rtol=1e-5, atol=1e-5
+            )
+            np.testing.assert_allclose(
+                np.asarray(dur_step), np.asarray(dur_full[:, t, u, :]), rtol=1e-5, atol=1e-5
+            )
+        if u < targets.shape[1]:
+            pred_vec, state = cast(
+                tuple[jax.Array, PyTree],
+                model.apply(
+                    {"params": params},
+                    targets[:, u],
+                    state,
+                    deterministic=True,
+                    method=model.pred_step,
+                ),
+            )
+
+    # 2. End-to-end JIT + value_and_grad with dropout
+    @jax.jit
+    def loss_fn(p: dict) -> jax.Array:
+        tok_l, dur_l, enc_l = cast(
+            tuple[jax.Array, jax.Array, jax.Array],
+            model.apply(
+                {"params": p},
+                feats,
+                feat_lens,
+                targets,
+                deterministic=False,
+                rngs={"dropout": jax.random.PRNGKey(99)},
+            ),
+        )
+        return jnp.mean(
+            tdt_loss(tok_l, dur_l, targets, enc_l, tgt_lens, durations=model.durations, sigma=0.05)
+        )
+
+    val, grads = jax.value_and_grad(loss_fn)(params)
+    assert jnp.isfinite(val)
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
+
+    # 3. Greedy and beam search decoding work unchanged through protocols
+    decode_fns = make_decode_fns(model, params)
+    g_res = tdt_greedy_decode(enc_out[0], int(enc_lens[0]), decode_fns, durations=model.durations)
+    b_res = tdt_beam_search(
+        enc_out[0], int(enc_lens[0]), decode_fns, durations=model.durations, beam_size=4
+    )
+    assert isinstance(g_res.tokens, tuple)
+    assert len(b_res) > 0
+
+
+def test_conformer_lstm_bfloat16_and_8x_subsampling() -> None:
+    cfg = TDTConfig(
+        vocab_size=28,
+        blank_id=0,
+        durations=(0, 1, 2, 3, 4),
+        encoder_type="conformer",
+        d_model=32,
+        num_heads=4,
+        num_layers=2,
+        d_ff=64,
+        conv_channels=16,
+        conv_kernel_size=5,
+        subsampling_factor=8,
+        encoder_dropout=0.1,
+        causal=True,
+        left_context=4,
+        predictor_type="lstm",
+        pred_embed_dim=16,
+        pred_hidden_dim=32,
+        pred_num_layers=1,
+        pred_dropout=0.1,
+        joint_dim=32,
+        joint_dropout=0.1,
+        compute_dtype="bfloat16",
+    )
+    model = build_tdt_model(cfg)
+    rng = jax.random.PRNGKey(55)
+    feats = jax.random.normal(rng, (2, 64, 80), dtype=jnp.float32)
+    feat_lens = jnp.array([64, 48], dtype=jnp.int32)
+    targets = jnp.array([[3, 7, 12], [5, 1, 0]], dtype=jnp.int32)
+    tgt_lens = jnp.array([3, 2], dtype=jnp.int32)
+
+    params = model.init(rng, feats, feat_lens, targets, deterministic=True)["params"]
+    # Master parameters stay float32
+    assert all(p.dtype == jnp.float32 for p in jax.tree_util.tree_leaves(params))
+
+    tok_l, dur_l, enc_l = cast(
+        tuple[jax.Array, jax.Array, jax.Array],
+        model.apply({"params": params}, feats, feat_lens, targets, deterministic=True),
+    )
+    assert tok_l.dtype == jnp.bfloat16
+    assert tok_l.shape == (2, 8, 4, 28)
+    np.testing.assert_array_equal(np.asarray(enc_l), np.array([8, 6]))
+
+    loss_val = tdt_loss(tok_l, dur_l, targets, enc_l, tgt_lens, durations=model.durations, sigma=0.05)
+    assert loss_val.dtype == jnp.float32
+    assert bool(jnp.all(jnp.isfinite(loss_val)))

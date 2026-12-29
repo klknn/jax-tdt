@@ -475,8 +475,8 @@ def tdt_loss(
         _tdt_loss_single,
         in_axes=(0, 0, 0, 0, 0, None, None, None, None),
     )(
-        token_logits,
-        duration_logits,
+        token_logits.astype(jnp.float32),
+        duration_logits.astype(jnp.float32),
         targets,
         input_lengths,
         target_lengths,

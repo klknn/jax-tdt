@@ -7,6 +7,7 @@ Concrete implementations of :class:`FeatureExtractorProtocol`,
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 
 import jax
 import jax.numpy as jnp
@@ -67,11 +68,9 @@ def speed_perturb(waveform: np.ndarray, factor: float) -> np.ndarray:
     """Resample waveform to change playback speed by ``factor`` (e.g., 0.9 or 1.1)."""
     if abs(factor - 1.0) < 1e-6:
         return waveform.astype(np.float32, copy=False)
-    up = int(round(100.0 / factor))
-    down = 100
-    g = int(np.gcd(up, down))
-    out = resample_poly(waveform.astype(np.float64), up // g, down // g)
-    return out.astype(np.float32)
+    frac = Fraction(1.0 / factor).limit_denominator(20)
+    out = resample_poly(waveform.astype(np.float32, copy=False), frac.numerator, frac.denominator)
+    return out.astype(np.float32, copy=False)
 
 
 def extract_log_mel_fbank(

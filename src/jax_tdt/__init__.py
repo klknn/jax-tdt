@@ -25,6 +25,9 @@ from jax_tdt.decoding import (
     tdt_greedy_decode,
 )
 from jax_tdt.encoder import (
+    ConformerConvModule,
+    ConformerEncoder,
+    ConformerEncoderLayer,
     Conv2dSubsampling,
     TransformerEncoder,
     build_attention_mask,
@@ -52,7 +55,7 @@ from jax_tdt.librispeech import (
 from jax_tdt.loss import tdt_loss
 from jax_tdt.metrics import ErrorRateResult, compute_cer, compute_wer
 from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
-from jax_tdt.predictor import StatelessPredictionNetwork
+from jax_tdt.predictor import LSTMPredictionNetwork, StatelessPredictionNetwork
 from jax_tdt.protocols import (
     DataLoaderProtocol,
     EncoderProtocol,
@@ -70,6 +73,9 @@ __all__ = [
     "Batch",
     "BeamHypothesis",
     "CharTokenizer",
+    "ConformerConvModule",
+    "ConformerEncoder",
+    "ConformerEncoderLayer",
     "Conv2dSubsampling",
     "DataLoaderProtocol",
     "DecodeResult",
@@ -83,6 +89,7 @@ __all__ = [
     "IdentityFeatureAugment",
     "IdentityWaveformAugment",
     "JoinerProtocol",
+    "LSTMPredictionNetwork",
     "LibriSpeechDataSource",
     "LibriSpeechRecord",
     "LoadedCheckpoint",

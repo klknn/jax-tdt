@@ -185,11 +185,45 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sigma", type=float, default=0.05)
     parser.add_argument("--fastemit-lambda", type=float, default=0.0)
     parser.add_argument("--durations", type=int, nargs="+", default=[0, 1, 2, 3, 4])
+    parser.add_argument(
+        "--encoder-type",
+        type=str,
+        default="transformer",
+        choices=["transformer", "conformer"],
+    )
     parser.add_argument("--d-model", type=int, default=256)
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--num-layers", type=int, default=8)
     parser.add_argument("--d-ff", type=int, default=1024)
     parser.add_argument("--conv-channels", type=int, default=64)
+    parser.add_argument("--conv-kernel-size", type=int, default=15)
+    parser.add_argument(
+        "--subsampling-factor",
+        type=int,
+        default=4,
+        choices=[4, 8],
+        help="Conv2D subsampling factor: 4 (40ms/frame) or 8 (80ms/frame FastConformer-style)",
+    )
+    parser.add_argument(
+        "--compute-dtype",
+        type=str,
+        default="float32",
+        choices=["float32", "bfloat16"],
+        help="Compute precision (master weights and TDT loss stay float32)",
+    )
+    parser.add_argument(
+        "--matmul-precision",
+        type=str,
+        default="default",
+        choices=["default", "tensorfloat32", "highest"],
+        help="JAX default matmul precision (tensorfloat32 speeds up float32 matmuls on Ampere+)",
+    )
+    parser.add_argument(
+        "--xla-cache-dir",
+        type=str,
+        default=".cache/jax_xla",
+        help="Persistent XLA compilation cache directory (set empty string to disable)",
+    )
     parser.add_argument(
         "--causal",
         action=argparse.BooleanOptionalAction,
@@ -203,8 +237,16 @@ def parse_args() -> argparse.Namespace:
         help="Local attention left context in subsampled frames (64 = 2.56s at 40ms/frame)",
     )
     parser.add_argument("--right-context", type=int, default=None)
+    parser.add_argument(
+        "--predictor-type",
+        type=str,
+        default="stateless",
+        choices=["stateless", "lstm"],
+    )
     parser.add_argument("--pred-embed-dim", type=int, default=128)
     parser.add_argument("--pred-context-size", type=int, default=2)
+    parser.add_argument("--pred-hidden-dim", type=int, default=320)
+    parser.add_argument("--pred-num-layers", type=int, default=2)
     parser.add_argument("--joint-dim", type=int, default=320)
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--eval-every", type=int, default=5)
@@ -246,6 +288,12 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.xla_cache_dir:
+        cache_path = Path(args.xla_cache_dir)
+        cache_path.mkdir(parents=True, exist_ok=True)
+        jax.config.update("jax_compilation_cache_dir", str(cache_path.resolve()))
+    if args.matmul_precision != "default":
+        jax.config.update("jax_default_matmul_precision", args.matmul_precision)
     print(f"JAX devices: {jax.devices()}", flush=True)
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -309,8 +357,8 @@ def main() -> None:
         drop_last=True,
         speed_factors=(0.9, 1.0, 1.1),
         seed=args.seed,
-        time_buckets=(640, 1152, 1536, 1920),
-        target_buckets=(48, 96, 128, 144),
+        time_buckets=(512, 768, 1024, 1280, 1536, 1792, 1920),
+        target_buckets=(48, 80, 112, 144),
         worker_count=args.worker_count,
     )
 
@@ -318,19 +366,27 @@ def main() -> None:
         vocab_size=tokenizer.vocab_size,
         blank_id=tokenizer.blank_id,
         durations=tuple(args.durations),
+        encoder_type=args.encoder_type,
         d_model=args.d_model,
         num_heads=args.num_heads,
         num_layers=args.num_layers,
         d_ff=args.d_ff,
         conv_channels=args.conv_channels,
+        conv_kernel_size=args.conv_kernel_size,
+        subsampling_factor=args.subsampling_factor,
         encoder_dropout=args.dropout,
         causal=args.causal,
         left_context=args.left_context,
         right_context=args.right_context,
+        predictor_type=args.predictor_type,
         pred_embed_dim=args.pred_embed_dim,
         pred_context_size=args.pred_context_size,
+        pred_hidden_dim=args.pred_hidden_dim,
+        pred_num_layers=args.pred_num_layers,
+        pred_dropout=args.dropout,
         joint_dim=args.joint_dim,
         joint_dropout=args.dropout,
+        compute_dtype=args.compute_dtype,
     )
     model = build_tdt_model(model_cfg)
 
@@ -349,9 +405,10 @@ def main() -> None:
     pred_params = count_parameters(params["predictor"])
     print(
         f"Model parameters: total={n_params:,} ({n_params / 1e6:.2f}M), "
-        f"stateless predictor={pred_params:,} | "
-        f"streaming causal={model_cfg.causal}, left_context={model_cfg.left_context}, "
-        f"right_context={model_cfg.right_context}",
+        f"{model_cfg.predictor_type} predictor={pred_params:,} | "
+        f"encoder={model_cfg.encoder_type} ({model_cfg.subsampling_factor}x, {model_cfg.compute_dtype}), "
+        f"streaming causal={model_cfg.causal}, "
+        f"left_context={model_cfg.left_context}, right_context={model_cfg.right_context}",
         flush=True,
     )
 
