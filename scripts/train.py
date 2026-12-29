@@ -100,6 +100,7 @@ def build_train_and_eval_steps(
                 blank_id=model.blank_id,
                 sigma=sigma,
                 fastemit_lambda=fastemit_lambda,
+                hat=model.hat,
             )
             return jnp.mean(per_ex_loss)
 
@@ -148,6 +149,7 @@ def build_train_and_eval_steps(
             blank_id=model.blank_id,
             sigma=0.0,
             fastemit_lambda=0.0,
+            hat=model.hat,
         )
         return jnp.mean(per_ex_loss)
 
@@ -178,6 +180,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pred-embed-dim", type=int, default=64)
     parser.add_argument("--pred-context-size", type=int, default=2)
     parser.add_argument("--joint-dim", type=int, default=256)
+    parser.add_argument("--hat", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--dropout", type=float, default=0.15)
     parser.add_argument("--freq-mask", type=int, default=15)
     parser.add_argument("--time-mask", type=int, default=30)
@@ -254,6 +257,7 @@ def main() -> None:
         pred_context_size=args.pred_context_size,
         joint_dim=args.joint_dim,
         joint_dropout=args.dropout,
+        hat=args.hat,
     )
     model = build_tdt_model(model_cfg)
 

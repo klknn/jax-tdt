@@ -14,6 +14,7 @@ from jax_tdt.predictor import (
     LSTMPredictionNetwork,
     LocalTransformerPredictionNetwork,
     StatelessPredictionNetwork,
+    V2EmbeddingPredictionNetwork,
 )
 from jax_tdt.protocols import EncoderProtocol, JoinerProtocol, PredictionNetworkProtocol
 from jax_tdt.types import Array, Float, Int, PyTree, typechecked
@@ -42,7 +43,7 @@ class TDTConfig:
     right_context: int | None = None
     use_rope: bool = True
 
-    # Prediction network ("stateless", "lstm", or "local_transformer")
+    # Prediction network ("stateless", "v2_embed", "lstm", or "local_transformer")
     predictor_type: str = "stateless"
     pred_embed_dim: int = 64
     pred_context_size: int = 2
@@ -53,9 +54,10 @@ class TDTConfig:
     pred_left_context: int = 8
     pred_dropout: float = 0.1
 
-    # Joint network
+    # Joint network & output factorization
     joint_dim: int = 256
     joint_dropout: float = 0.15
+    hat: bool = False
 
     # Compute precision ("float32" or "bfloat16"; params & loss remain float32)
     compute_dtype: str = "float32"
@@ -74,6 +76,7 @@ class TDTModel(nn.Module):
     joiner: JoinerProtocol
     durations: tuple[int, ...] = (0, 1, 2, 3, 4)
     blank_id: int = 0
+    hat: bool = False
 
     def setup(self) -> None:
         if self.predictor.vocab_size != self.joiner.vocab_size:
@@ -218,6 +221,17 @@ def build_tdt_model(config: TDTConfig) -> TDTModel:
             blank_id=config.blank_id,
             dtype=dtype,
         )
+    elif config.predictor_type == "v2_embed":
+        predictor = V2EmbeddingPredictionNetwork(
+            vocab_size=config.vocab_size,
+            embed_dim=config.pred_embed_dim,
+            hidden_dim=config.pred_hidden_dim,
+            context_size=config.pred_context_size,
+            num_heads=config.pred_num_heads,
+            dropout_rate=config.pred_dropout,
+            blank_id=config.blank_id,
+            dtype=dtype,
+        )
     elif config.predictor_type == "local_transformer":
         predictor = LocalTransformerPredictionNetwork(
             vocab_size=config.vocab_size,
@@ -235,7 +249,7 @@ def build_tdt_model(config: TDTConfig) -> TDTModel:
     else:
         raise ValueError(
             f"Unknown predictor_type {config.predictor_type!r}; "
-            "expected 'stateless', 'lstm', or 'local_transformer'"
+            "expected 'stateless', 'v2_embed', 'lstm', or 'local_transformer'"
         )
 
     joiner = TDTJoiner(
@@ -251,4 +265,5 @@ def build_tdt_model(config: TDTConfig) -> TDTModel:
         joiner=joiner,
         durations=config.durations,
         blank_id=config.blank_id,
+        hat=config.hat,
     )

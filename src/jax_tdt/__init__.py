@@ -52,13 +52,14 @@ from jax_tdt.librispeech import (
     download_librispeech_split,
     parse_librispeech_split,
 )
-from jax_tdt.loss import tdt_loss
+from jax_tdt.loss import hat_token_log_probs, tdt_loss
 from jax_tdt.metrics import ErrorRateResult, compute_cer, compute_wer
 from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
 from jax_tdt.predictor import (
     LSTMPredictionNetwork,
     LocalTransformerPredictionNetwork,
     StatelessPredictionNetwork,
+    V2EmbeddingPredictionNetwork,
 )
 from jax_tdt.protocols import (
     DataLoaderProtocol,
@@ -113,6 +114,7 @@ __all__ = [
     "TransformerEncoder",
     "Utterance",
     "UtteranceDataSource",
+    "V2EmbeddingPredictionNetwork",
     "WaveformAugmentProtocol",
     "build_attention_mask",
     "build_tdt_model",
@@ -121,6 +123,7 @@ __all__ = [
     "decode_dataset",
     "download_librispeech_split",
     "extract_log_mel_fbank",
+    "hat_token_log_probs",
     "load_an4_datasets",
     "load_checkpoint",
     "load_train_state",

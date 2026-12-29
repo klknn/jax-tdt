@@ -16,6 +16,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from jax_tdt.loss import hat_token_log_probs
 from jax_tdt.model import TDTModel
 from jax_tdt.types import Array, Float, Int, PyTree, typechecked
 
@@ -128,9 +129,12 @@ def make_decode_fns(
                 method=model.join_step,
             ),
         )
-        return jax.nn.log_softmax(
-            tok_logits.astype(jnp.float32), axis=-1
-        ), jax.nn.log_softmax(dur_logits.astype(jnp.float32), axis=-1)
+        tok_lp = (
+            hat_token_log_probs(tok_logits, blank_id=model.blank_id)
+            if model.hat
+            else jax.nn.log_softmax(tok_logits.astype(jnp.float32), axis=-1)
+        )
+        return tok_lp, jax.nn.log_softmax(dur_logits.astype(jnp.float32), axis=-1)
 
     return TDTDecodeFns(
         init_pred_state=_init_pred_state,

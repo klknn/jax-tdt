@@ -7,6 +7,7 @@ from typing import cast
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from jax_tdt.decoding import (
     TDTDecodeFns,
@@ -19,7 +20,8 @@ from jax_tdt.model import TDTConfig, build_tdt_model
 from jax_tdt.types import PyTree
 
 
-def test_beam_search_matches_exact_tdt_marginal_probability() -> None:
+@pytest.mark.parametrize("hat", [False, True])
+def test_beam_search_matches_exact_tdt_marginal_probability(hat: bool) -> None:
     """With unbounded beam size, TDT beam search score equals -tdt_loss for any sequence."""
     cfg = TDTConfig(
         vocab_size=4,
@@ -33,6 +35,7 @@ def test_beam_search_matches_exact_tdt_marginal_probability() -> None:
         pred_embed_dim=8,
         pred_context_size=2,
         joint_dim=16,
+        hat=hat,
     )
     model = build_tdt_model(cfg)
     rng = jax.random.PRNGKey(7)
@@ -77,7 +80,16 @@ def test_beam_search_matches_exact_tdt_marginal_probability() -> None:
         ),
     )
     exact_nll = float(
-        tdt_loss(tok_l, dur_l, tgt, enc_lens, tgt_len, durations=model.durations, sigma=0.0)[0]
+        tdt_loss(
+            tok_l,
+            dur_l,
+            tgt,
+            enc_lens,
+            tgt_len,
+            durations=model.durations,
+            sigma=0.0,
+            hat=model.hat,
+        )[0]
     )
     np.testing.assert_allclose(best.score, -exact_nll, rtol=1e-2, atol=1e-2)
 

@@ -94,6 +94,7 @@ def build_grad_and_update_fns(
                 blank_id=model.blank_id,
                 sigma=sigma,
                 fastemit_lambda=fastemit_lambda,
+                hat=model.hat,
             )
             return jnp.mean(per_ex)
 
@@ -167,6 +168,7 @@ def build_grad_and_update_fns(
                 blank_id=model.blank_id,
                 sigma=sigma,
                 fastemit_lambda=fastemit_lambda,
+                hat=model.hat,
             )
             return jnp.mean(per_ex)
 
@@ -317,7 +319,7 @@ def parse_args() -> argparse.Namespace:
         "--predictor-type",
         type=str,
         default="stateless",
-        choices=["stateless", "lstm", "local_transformer"],
+        choices=["stateless", "v2_embed", "lstm", "local_transformer"],
     )
     parser.add_argument("--pred-embed-dim", type=int, default=128)
     parser.add_argument("--pred-context-size", type=int, default=2)
@@ -327,6 +329,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pred-d-ff", type=int, default=512)
     parser.add_argument("--pred-left-context", type=int, default=8)
     parser.add_argument("--joint-dim", type=int, default=320)
+    parser.add_argument(
+        "--hat",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use Hybrid Autoregressive Transducer (HAT) factorization (sigmoid blank + softmax labels)",
+    )
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--eval-every", type=int, default=5)
     parser.add_argument(
@@ -470,6 +478,7 @@ def main() -> None:
         pred_dropout=args.dropout,
         joint_dim=args.joint_dim,
         joint_dropout=args.dropout,
+        hat=args.hat,
         compute_dtype=args.compute_dtype,
     )
     model = build_tdt_model(model_cfg)
@@ -491,7 +500,8 @@ def main() -> None:
         f"Model parameters: total={n_params:,} ({n_params / 1e6:.2f}M), "
         f"{model_cfg.predictor_type} predictor={pred_params:,} | "
         f"encoder={model_cfg.encoder_type} ({model_cfg.subsampling_factor}x, {model_cfg.compute_dtype}, "
-        f"pos={'RoPE' if model_cfg.use_rope else 'NoPE'}), "
+        f"pos={'RoPE' if model_cfg.use_rope else 'NoPE'}, "
+        f"hat={model_cfg.hat}), "
         f"streaming causal={model_cfg.causal}, "
         f"left_context={model_cfg.left_context}, right_context={model_cfg.right_context}",
         flush=True,

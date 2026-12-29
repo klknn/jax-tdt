@@ -29,6 +29,7 @@ from jax_tdt.predictor import (
     LSTMPredictionNetwork,
     LocalTransformerPredictionNetwork,
     StatelessPredictionNetwork,
+    V2EmbeddingPredictionNetwork,
 )
 from jax_tdt.protocols import (
     DataLoaderProtocol,
@@ -763,6 +764,119 @@ def test_local_transformer_predictor_kv_cache_equivalence_and_grad() -> None:
         )
         return jnp.mean(
             tdt_loss(tok_l, dur_l, targets, enc_l, tgt_lens, durations=model.durations, sigma=0.05)
+        )
+
+    val, grads = jax.value_and_grad(loss_fn)(params)
+    assert jnp.isfinite(val)
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
+
+    decode_fns = make_decode_fns(model, params)
+    g_res = tdt_greedy_decode(enc_out[0], int(enc_lens[0]), decode_fns, durations=model.durations)
+    b_res = tdt_beam_search(
+        enc_out[0], int(enc_lens[0]), decode_fns, durations=model.durations, beam_size=4
+    )
+    assert isinstance(g_res.tokens, tuple)
+    assert len(b_res) > 0
+
+
+def test_v2_embedding_predictor_equivalence_and_hat_grad() -> None:
+    """Verify V2EmbeddingPredictionNetwork matches full/step outputs and trains with HAT-TDT."""
+    cfg = TDTConfig(
+        vocab_size=16,
+        blank_id=0,
+        durations=(0, 1, 2, 3, 4),
+        encoder_type="conformer",
+        d_model=24,
+        num_heads=4,
+        num_layers=2,
+        d_ff=48,
+        conv_channels=12,
+        conv_kernel_size=5,
+        subsampling_factor=8,
+        causal=True,
+        left_context=4,
+        use_rope=False,
+        predictor_type="v2_embed",
+        pred_embed_dim=16,
+        pred_hidden_dim=24,
+        pred_context_size=2,
+        pred_num_heads=4,
+        pred_dropout=0.1,
+        joint_dim=24,
+        joint_dropout=0.1,
+        hat=True,
+    )
+    model = build_tdt_model(cfg)
+    assert isinstance(model.predictor, V2EmbeddingPredictionNetwork)
+    assert isinstance(model.predictor, PredictionNetworkProtocol)
+    assert model.hat is True
+
+    rng = jax.random.PRNGKey(123)
+    feats = jax.random.normal(rng, (2, 48, 80), dtype=jnp.float32)
+    feat_lens = jnp.array([48, 40], dtype=jnp.int32)
+    targets = jnp.array([[3, 7, 12, 4, 9], [5, 1, 9, 8, 6]], dtype=jnp.int32)
+    tgt_lens = jnp.array([5, 4], dtype=jnp.int32)
+
+    params = model.init(rng, feats, feat_lens, targets, deterministic=True)["params"]
+    tok_full, dur_full, _ = cast(
+        tuple[jax.Array, jax.Array, jax.Array],
+        model.apply({"params": params}, feats, feat_lens, targets, deterministic=True),
+    )
+    enc_out, enc_lens = cast(
+        tuple[jax.Array, jax.Array],
+        model.apply({"params": params}, feats, feat_lens, deterministic=True, method=model.encode),
+    )
+    pred_vec, state = cast(
+        tuple[jax.Array, PyTree],
+        model.apply({"params": params}, 2, method=model.init_pred_state),
+    )
+    for u in range(targets.shape[1] + 1):
+        tok_step, dur_step = cast(
+            tuple[jax.Array, jax.Array],
+            model.apply({"params": params}, enc_out[:, 0, :], pred_vec, method=model.join_step),
+        )
+        np.testing.assert_allclose(
+            np.asarray(tok_step), np.asarray(tok_full[:, 0, u, :]), rtol=1e-4, atol=1e-4
+        )
+        np.testing.assert_allclose(
+            np.asarray(dur_step), np.asarray(dur_full[:, 0, u, :]), rtol=1e-4, atol=1e-4
+        )
+        if u < targets.shape[1]:
+            pred_vec, state = cast(
+                tuple[jax.Array, PyTree],
+                model.apply(
+                    {"params": params},
+                    targets[:, u],
+                    state,
+                    deterministic=True,
+                    method=model.pred_step,
+                ),
+            )
+
+    @jax.jit
+    def loss_fn(p: dict) -> jax.Array:
+        tok_l, dur_l, enc_l = cast(
+            tuple[jax.Array, jax.Array, jax.Array],
+            model.apply(
+                {"params": p},
+                feats,
+                feat_lens,
+                targets,
+                deterministic=False,
+                rngs={"dropout": jax.random.PRNGKey(202)},
+            ),
+        )
+        return jnp.mean(
+            tdt_loss(
+                tok_l,
+                dur_l,
+                targets,
+                enc_l,
+                tgt_lens,
+                durations=model.durations,
+                sigma=0.05,
+                hat=True,
+            )
         )
 
     val, grads = jax.value_and_grad(loss_fn)(params)

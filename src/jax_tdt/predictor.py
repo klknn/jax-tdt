@@ -1,8 +1,8 @@
-"""Prediction Networks (Stateless, LSTM, and Causal Local-Attention Transformer) in Flax Linen.
+"""Prediction Networks (Stateless, V2 Multi-Head Embedding, LSTM, Local-Attn Transformer) in Flax Linen.
 
-:class:`StatelessPredictionNetwork`, :class:`LSTMPredictionNetwork`, and
-:class:`LocalTransformerPredictionNetwork` all implement
-:class:`jax_tdt.protocols.PredictionNetworkProtocol`.
+:class:`StatelessPredictionNetwork`, :class:`V2EmbeddingPredictionNetwork`,
+:class:`LSTMPredictionNetwork`, and :class:`LocalTransformerPredictionNetwork`
+all implement :class:`jax_tdt.protocols.PredictionNetworkProtocol`.
 """
 
 from __future__ import annotations
@@ -510,3 +510,134 @@ class LocalTransformerPredictionNetwork(nn.Module):
         out = self.final_norm(h)
         next_state: PyTree = (step_idx + jnp.int32(1), tuple(new_caches))
         return out, next_state
+
+
+class V2EmbeddingPredictionNetwork(nn.Module):
+    """Multi-head position-weighted finite-context embedding predictor (Botros et al., 2021).
+
+    Implements Google's "Tied & Reduced" (V2) RNN-T prediction network architecture:
+    embeds the last ``context_size`` (default ``N = 2``) non-blank tokens, computes
+    per-head dot-product weights between each slot's token embedding and a learned
+    position vector (no recurrence, no cross-token attention), averages over the
+    ``N`` history slots, and applies a linear projection + LayerNorm + Swish.
+
+    Satisfies :class:`jax_tdt.protocols.PredictionNetworkProtocol` with an O(1)
+    rolling ``(batch, context_size)`` token-ID ring buffer as decoder state.
+    """
+
+    vocab_size: int
+    embed_dim: int = 128
+    hidden_dim: int = 256
+    context_size: int = 2
+    num_heads: int = 4
+    dropout_rate: float = 0.1
+    blank_id: int = 0
+    dtype: Any = jnp.float32
+
+    def setup(self) -> None:
+        if self.context_size < 1:
+            raise ValueError(f"context_size must be >= 1, got {self.context_size}")
+        if self.embed_dim % self.num_heads != 0:
+            raise ValueError(
+                f"embed_dim={self.embed_dim} must be divisible by num_heads={self.num_heads}"
+            )
+        head_dim = self.embed_dim // self.num_heads
+        self.embedding = nn.Embed(
+            num_embeddings=self.vocab_size,
+            features=self.embed_dim,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="token_embed",
+        )
+        # Learnable position vectors P of shape (context_size, num_heads, head_dim)
+        self.pos_vectors = self.param(
+            "pos_vectors",
+            nn.initializers.normal(stddev=head_dim**-0.5),
+            (self.context_size, self.num_heads, head_dim),
+            jnp.float32,
+        )
+        self.drop = nn.Dropout(rate=self.dropout_rate)
+        self.out_proj = nn.Dense(
+            features=self.hidden_dim,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="out_proj",
+        )
+        self.norm = nn.LayerNorm(
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="norm",
+        )
+
+    @property
+    def output_dim(self) -> int:
+        return self.hidden_dim
+
+    def _pool_windows(
+        self,
+        windows: Array,
+        deterministic: bool = True,
+    ) -> Array:
+        """Apply multi-head position-weighted pooling to embedded windows (..., N, E)."""
+        head_dim = self.embed_dim // self.num_heads
+        emb = self.drop(windows, deterministic=deterministic)
+        # Split embedding dim into (..., N, H, D)
+        emb_h = emb.reshape((*emb.shape[:-1], self.num_heads, head_dim))
+        pos = self.pos_vectors.astype(emb_h.dtype)  # (N, H, D)
+        # Per-head content-by-position scalar weights: (..., N, H)
+        scale = jnp.asarray(head_dim**-0.5, dtype=emb_h.dtype)
+        weights = jnp.sum(emb_h * pos, axis=-1) * scale  # (..., N, H)
+        # Weighted average over the N history slots -> (..., H, D) -> (..., E)
+        pooled = jnp.mean(weights[..., None] * emb_h, axis=-3)
+        pooled = pooled.reshape((*emb.shape[:-2], self.embed_dim))
+        return nn.silu(self.norm(self.out_proj(pooled)))
+
+    @typechecked
+    def __call__(
+        self,
+        targets: Int[Array, "batch target"],
+        deterministic: bool = True,
+    ) -> Float[Array, "batch target_plus_1 pred_dim"]:
+        """Compute V2 embedding predictor outputs for all u = 0 .. U in parallel."""
+        batch, target_len = targets.shape
+        prefix = jnp.full((batch, self.context_size), self.blank_id, dtype=targets.dtype)
+        padded = jnp.concatenate([prefix, targets], axis=1)  # (B, U + N)
+        embedded = self.embedding(padded)  # (B, U + N, E)
+
+        # Stack sliding windows of length N along axis=2 -> (B, U + 1, N, E)
+        windows = jnp.stack(
+            [
+                embedded[:, offset : offset + target_len + 1, :]
+                for offset in range(self.context_size)
+            ],
+            axis=2,
+        )
+        return self._pool_windows(windows, deterministic=deterministic)
+
+    @typechecked
+    def init_state(
+        self,
+        batch_size: int,
+    ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
+        """Initialize N-token rolling context window with blank_id."""
+        context = jnp.full((batch_size, self.context_size), self.blank_id, dtype=jnp.int32)
+        emb = self.embedding(context)  # (B, N, E)
+        pred_vec = self._pool_windows(emb, deterministic=True)
+        return pred_vec, context
+
+    @typechecked
+    def step(
+        self,
+        token: Int[Array, "batch"],
+        state: PyTree,
+        deterministic: bool = True,
+    ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
+        """Shift the rolling N-token window by one emitted token in O(1)."""
+        prev_context: Int[Array, "batch context"] = state  # type: ignore[assignment]
+        if self.context_size == 1:
+            new_context = token[:, None]
+        else:
+            new_context = jnp.concatenate([prev_context[:, 1:], token[:, None]], axis=1)
+        emb = self.embedding(new_context)  # (B, N, E)
+        pred_vec = self._pool_windows(emb, deterministic=deterministic)
+        return pred_vec, new_context
