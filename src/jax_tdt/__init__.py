@@ -64,6 +64,14 @@ from jax_tdt.librispeech import (
 from jax_tdt.loss import hat_token_log_probs, tdt_loss
 from jax_tdt.metrics import ErrorRateResult, compute_cer, compute_wer
 from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
+from jax_tdt.optim import (
+    OptimConfig,
+    build_lr_schedule,
+    build_optimizer,
+    make_muon_dimension_numbers,
+    make_weight_decay_mask,
+    resolve_schedule_steps,
+)
 from jax_tdt.predictor import (
     ConcatPooler,
     LSTMPredictionNetwork,
@@ -117,6 +125,7 @@ __all__ = [
     "LogMelFeatureExtractor",
     "MultiHeadPosPooler",
     "MultiHeadSelfAttention",
+    "OptimConfig",
     "PredictionNetworkProtocol",
     "ScannedBlockStack",
     "SentencePieceTokenizer",
@@ -139,6 +148,8 @@ __all__ = [
     "WindowedPredictionNetwork",
     "apply_rope",
     "build_attention_mask",
+    "build_lr_schedule",
+    "build_optimizer",
     "build_tdt_model",
     "compute_cer",
     "compute_wer",
@@ -152,7 +163,10 @@ __all__ = [
     "make_decode_fns",
     "make_jit_beam_decoder",
     "make_jit_greedy_decoder",
+    "make_muon_dimension_numbers",
+    "make_weight_decay_mask",
     "parse_librispeech_split",
+    "resolve_schedule_steps",
     "save_checkpoint",
     "save_train_state",
     "spec_augment",

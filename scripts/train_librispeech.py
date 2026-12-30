@@ -34,6 +34,7 @@ from jax_tdt.librispeech import (
 from jax_tdt.loss import tdt_loss
 from jax_tdt.metrics import compute_cer, compute_wer
 from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
+from jax_tdt.optim import OptimConfig, build_optimizer, resolve_schedule_steps
 from jax_tdt.protocols import FeatureAugmentProtocol
 from jax_tdt.tensorboard import TensorBoardLogger
 from jax_tdt.tokenizer import SentencePieceTokenizer
@@ -231,14 +232,42 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--spm-type", type=str, default="bpe", choices=["bpe", "unigram"])
     p.add_argument("--max-duration-sec", type=float, default=16.7)
     p.add_argument("--epochs", type=int, default=50)
+    p.add_argument("--max-updates", type=int, default=None, help="Step-based training budget (overrides --epochs)")
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--grad-accum", type=int, default=8)
     p.add_argument("--bucket-sort", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--worker-count", type=int, default=0)
     p.add_argument("--read-threads", type=int, default=8)
+    p.add_argument(
+        "--optimizer",
+        type=str,
+        default="adamw",
+        choices=["adamw", "rmspropw", "muon", "ademamix", "lion"],
+    )
+    p.add_argument(
+        "--lr-schedule",
+        type=str,
+        default="cosine",
+        choices=["cosine", "wsd", "inv_sqrt"],
+    )
     p.add_argument("--lr", type=float, default=1.5e-3)
+    p.add_argument("--end-lr", type=float, default=1e-5)
     p.add_argument("--weight-decay", type=float, default=1e-2)
+    p.add_argument("--wd-mask-2d", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--grad-clip", type=float, default=5.0)
+    p.add_argument("--warmup-steps", type=int, default=None, help="Step-based warmup (overrides --warmup-ratio)")
     p.add_argument("--warmup-ratio", type=float, default=0.08)
+    p.add_argument("--decay-steps", type=int, default=None, help="Step-based WSD cooldown (overrides --decay-ratio)")
+    p.add_argument("--decay-ratio", type=float, default=0.20)
+    p.add_argument("--wsd-decay", type=str, default="cosine", choices=["cosine", "linear", "sqrt"])
+    p.add_argument("--b1", type=float, default=0.9)
+    p.add_argument("--b2", type=float, default=0.98)
+    p.add_argument("--eps", type=float, default=1e-8)
+    p.add_argument("--momentum", type=float, default=0.0, help="RMSPropW normalized EMA momentum (0=pure RMSPropW)")
+    p.add_argument("--nesterov", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--muon-beta", type=float, default=0.95)
+    p.add_argument("--muon-consistent-rms", type=float, default=0.2)
+    p.add_argument("--adam-lr-ratio", type=float, default=1.0)
     p.add_argument("--ema-decay", type=float, default=0.999)
     p.add_argument("--sigma", type=float, default=0.05)
     p.add_argument("--fastemit-lambda", type=float, default=0.0)
@@ -406,17 +435,44 @@ def main() -> None:
         flush=True,
     )
 
-    total_updates = args.epochs * max(1, len(train_loader) // args.grad_accum)
-    schedule = optax.warmup_cosine_decay_schedule(
-        init_value=1e-6,
-        peak_value=args.lr,
-        warmup_steps=max(1, int(total_updates * args.warmup_ratio)),
-        decay_steps=total_updates,
-        end_value=1e-5,
+    updates_per_epoch = max(1, len(train_loader) // args.grad_accum)
+    if args.max_updates is not None:
+        total_updates = int(args.max_updates)
+        max_epochs = max(1, (total_updates + updates_per_epoch - 1) // updates_per_epoch)
+    else:
+        total_updates = args.epochs * updates_per_epoch
+        max_epochs = args.epochs
+
+    optim_cfg = OptimConfig(
+        optimizer=args.optimizer,
+        lr_schedule=args.lr_schedule,
+        lr=args.lr,
+        end_lr=args.end_lr,
+        warmup_steps=args.warmup_steps,
+        warmup_ratio=args.warmup_ratio,
+        decay_steps=args.decay_steps,
+        decay_ratio=args.decay_ratio,
+        wsd_decay=args.wsd_decay,
+        weight_decay=args.weight_decay,
+        wd_mask_2d=args.wd_mask_2d,
+        grad_clip=args.grad_clip,
+        b1=args.b1,
+        b2=args.b2,
+        eps=args.eps,
+        momentum=args.momentum,
+        nesterov=args.nesterov,
+        muon_beta=args.muon_beta,
+        muon_consistent_rms=args.muon_consistent_rms,
+        adam_lr_ratio=args.adam_lr_ratio,
     )
-    optimizer = optax.chain(
-        optax.clip_by_global_norm(5.0),
-        optax.adamw(learning_rate=schedule, b1=0.9, b2=0.98, eps=1e-8, weight_decay=args.weight_decay),
+    optimizer, schedule = build_optimizer(optim_cfg, total_updates)
+    wu_steps, dec_steps = resolve_schedule_steps(optim_cfg, total_updates)
+    print(
+        f"Optimizer: {optim_cfg.optimizer} (lr={optim_cfg.lr:.2e}, wd={optim_cfg.weight_decay}, "
+        f"wd_mask_2d={optim_cfg.wd_mask_2d}, clip={optim_cfg.grad_clip}, b1={optim_cfg.b1}, "
+        f"b2={optim_cfg.b2}, mom={optim_cfg.momentum}) | "
+        f"Schedule: {optim_cfg.lr_schedule} (warmup={wu_steps}, decay={dec_steps}, total={total_updates} steps)",
+        flush=True,
     )
     opt_state = optimizer.init(params)
 
@@ -497,7 +553,7 @@ def main() -> None:
             improved = " *BEST*"
         return dev_res, extra_metrics, f"{extra_str}{improved}"
 
-    for epoch in range(start_epoch, args.epochs + 1):
+    for epoch in range(start_epoch, max_epochs + 1):
         ep_t0 = time.time()
         update_losses: list[float] = []
         gnorms: list[float] = []
@@ -551,8 +607,9 @@ def main() -> None:
 
             need_tb = tb_logger.enabled and (global_update % args.tb_log_every == 0)
             need_log = global_update % 200 == 0
+            reached_max = args.max_updates is not None and global_update >= total_updates
             need_eval = args.eval_every_updates > 0 and (global_update % args.eval_every_updates == 0)
-            if not (need_tb or need_log or need_eval):
+            if not (need_tb or need_log or need_eval or reached_max):
                 continue
 
             loss_val, gnorm_val = _flush_pending()
@@ -560,7 +617,7 @@ def main() -> None:
             if need_tb:
                 tb_logger.log_train_step(step=global_update, loss=loss_val, grad_norm=gnorm_val, lr=cur_lr_mid)
                 tb_logger.flush()
-            if need_log:
+            if need_log or reached_max:
                 recent = float(np.mean(update_losses[-200:]))
                 print(
                     f"  [Epoch {epoch:3d} | upd {global_update:5d}/{total_updates} | {time.time() - ep_t0:5.1f}s] "
@@ -598,6 +655,8 @@ def main() -> None:
                         **extra_metrics,
                     },
                 )
+            if reached_max:
+                break
 
         _flush_pending()
         ep_sec = time.time() - ep_t0
@@ -613,7 +672,8 @@ def main() -> None:
             "grad_norm": mean_gnorm,
         }
 
-        if (epoch % args.eval_every == 0) or (epoch in (1, args.epochs)):
+        hit_max_updates = args.max_updates is not None and global_update >= total_updates
+        if (epoch % args.eval_every == 0) or (epoch in (1, max_epochs)) or hit_max_updates:
             dev_res, extra_metrics, suffix = _evaluate_and_maybe_save(epoch, global_update)
             dur_dist = dev_res["duration_distribution"]
             hist_entry.update(
@@ -640,7 +700,7 @@ def main() -> None:
             tb_logger.flush()
             dur_str = ", ".join(f"d={d}:{dur_dist[str(d)] * 100:.0f}%" for d in model.durations)
             print(
-                f"Epoch {epoch:3d}/{args.epochs} ({ep_sec:5.1f}s) | lr={cur_lr:.2e} | "
+                f"Epoch {epoch:3d}/{max_epochs} ({ep_sec:5.1f}s) | lr={cur_lr:.2e} | "
                 f"train_loss={mean_loss:6.2f} | gnorm={mean_gnorm:5.2f} | "
                 f"dev_CER={dev_res['cer_pct']:5.2f}% | dev_WER={dev_res['wer_pct']:5.2f}% | "
                 f"frames/step={dev_res['frames_per_step']:.2f} [{dur_str}]{suffix}",
@@ -651,7 +711,7 @@ def main() -> None:
                 step=global_update, epoch=epoch, epoch_sec=ep_sec, train_loss=mean_loss, grad_norm=mean_gnorm, lr=cur_lr
             )
             print(
-                f"Epoch {epoch:3d}/{args.epochs} ({ep_sec:5.1f}s) | lr={cur_lr:.2e} | "
+                f"Epoch {epoch:3d}/{max_epochs} ({ep_sec:5.1f}s) | lr={cur_lr:.2e} | "
                 f"train_loss={mean_loss:6.2f} | gnorm={mean_gnorm:5.2f}",
                 flush=True,
             )
@@ -675,6 +735,8 @@ def main() -> None:
             best_metric=best_dev_wer,
         )
         _append_history(history_path, hist_entry)
+        if hit_max_updates:
+            break
 
     # Final evaluation on test split
     best_path = save_dir / "best.msgpack" if (save_dir / "best.msgpack").exists() else save_dir / "last.msgpack"
