@@ -93,9 +93,15 @@ def test_bestrq_model_forward_and_jit_grad(causal: bool) -> None:
 
     @jax.jit
     def loss_fn(p: dict) -> jax.Array:
-        targets = rpq.quantize(feats, stride=8)
+        targets = rpq.quantize(feats, stride=8, causal=causal)
         m_feats, m_sub = apply_bestrq_mask(
-            feats, lens, jax.random.PRNGKey(4), mask_prob=0.05, mask_length=24, stride=8
+            feats,
+            lens,
+            jax.random.PRNGKey(4),
+            mask_prob=0.05,
+            mask_length=24,
+            stride=8,
+            causal=causal,
         )
         logits, _ = cast(
             tuple[jax.Array, jax.Array],

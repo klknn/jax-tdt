@@ -82,11 +82,21 @@ class RandomProjectionQuantizer:
         self,
         feats: Float[Array, "batch time feat"],
         stride: int,
+        causal: bool = False,
     ) -> Int[Array, "batch codebooks sub_time"]:
-        """Stack ``stride`` consecutive raw frames and return nearest codebook indices."""
+        """Stack ``stride`` consecutive raw frames and return nearest codebook indices.
+
+        When ``causal=True``, left-pads by ``stride - 1`` frames so subsampled frame ``s``
+        stacks raw frames ``[s*stride - (stride - 1) .. s*stride]`` (aligned with the causal
+        Conv2D frontend's anchor at ``s*stride``, avoiding future-frame target leakage).
+        """
         batch, raw_t, feat_dim = feats.shape
         sub_t = raw_t // stride
-        trimmed = feats[:, : sub_t * stride, :].astype(jnp.float32)
+        if causal and stride > 1:
+            padded = jnp.pad(feats.astype(jnp.float32), ((0, 0), (stride - 1, 0), (0, 0)))
+            trimmed = padded[:, : sub_t * stride, :]
+        else:
+            trimmed = feats[:, : sub_t * stride, :].astype(jnp.float32)
         stacked = trimmed.reshape((batch, sub_t, stride * feat_dim))
 
         # Project and L2-normalize (unit-norm Euclidean argmin == cosine argmax)
@@ -106,6 +116,7 @@ def apply_bestrq_mask(
     mask_length: int = 40,
     noise_std: float = 0.1,
     stride: int = 8,
+    causal: bool = False,
 ) -> tuple[
     Float[Array, "batch time feat"],
     Bool[Array, "batch sub_time"],
@@ -123,8 +134,7 @@ def apply_bestrq_mask(
     valid_raw = jnp.arange(raw_t)[None, :] < feat_lengths[:, None]  # (B, T)
     starts = (jax.random.uniform(k_start, (batch, raw_t)) < mask_prob) & valid_raw
 
-    # Expand each sampled start forward by `mask_length` frames via 1D max-pool / cumsum trick
-    # Using prefix sums: a frame t is covered iff sum(starts[max(0, t-L+1) .. t]) > 0
+    # Expand each sampled start forward by `mask_length` frames via prefix sums
     starts_i = starts.astype(jnp.int32)
     csum = jnp.cumsum(starts_i, axis=1)
     shifted = jnp.concatenate(
@@ -141,8 +151,13 @@ def apply_bestrq_mask(
     masked_feats = jnp.where(valid_raw[:, :, None], masked_feats, jnp.asarray(0.0, dtype=feats.dtype))
 
     sub_t = raw_t // stride
-    block_mask = raw_mask[:, : sub_t * stride].reshape((batch, sub_t, stride))
-    valid_sub = (jnp.arange(sub_t)[None, :] * stride + stride) <= feat_lengths[:, None]
+    if causal and stride > 1:
+        padded_mask = jnp.pad(raw_mask, ((0, 0), (stride - 1, 0)), constant_values=False)
+        block_mask = padded_mask[:, : sub_t * stride].reshape((batch, sub_t, stride))
+        valid_sub = (jnp.arange(sub_t)[None, :] * stride) < feat_lengths[:, None]
+    else:
+        block_mask = raw_mask[:, : sub_t * stride].reshape((batch, sub_t, stride))
+        valid_sub = (jnp.arange(sub_t)[None, :] * stride + stride) <= feat_lengths[:, None]
     masked_sub = jnp.all(block_mask, axis=-1) & valid_sub
     return masked_feats, masked_sub
 

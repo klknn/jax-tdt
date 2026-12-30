@@ -95,6 +95,7 @@ def _build_step_fns(
     bestrq_cfg: BestRQConfig,
     ema_decay: float,
     grad_accum: int,
+    causal: bool = False,
 ):
     def _batch_metrics_and_grads(
         params: PyTree,
@@ -103,7 +104,7 @@ def _build_step_fns(
         rng: PRNGKeyArray,
     ) -> tuple[tuple[Float[Array, ""], Float[Array, ""], Float[Array, ""]], PyTree]:
         mask_rng, drop_rng = jax.random.split(rng)
-        targets = rpq.quantize(feats, stride=bestrq_cfg.subsampling_factor)
+        targets = rpq.quantize(feats, stride=bestrq_cfg.subsampling_factor, causal=causal)
         masked_feats, masked_sub = apply_bestrq_mask(
             feats,
             feat_lengths,
@@ -112,6 +113,7 @@ def _build_step_fns(
             mask_length=bestrq_cfg.mask_length,
             noise_std=bestrq_cfg.noise_std,
             stride=bestrq_cfg.subsampling_factor,
+            causal=causal,
         )
 
         def loss_fn(p: PyTree) -> tuple[Float[Array, ""], tuple[Float[Array, ""], Float[Array, ""]]]:
@@ -438,7 +440,7 @@ def main() -> None:
         print(f"Resumed {state_path} at global_update={global_update}/{total_updates}", flush=True)
 
     init_accum, accum_step, apply_accum, single_step = _build_step_fns(
-        model, rpq, optimizer, bestrq_cfg, args.ema_decay, args.grad_accum
+        model, rpq, optimizer, bestrq_cfg, args.ema_decay, args.grad_accum, causal=model_cfg.causal
     )
     tb_logger = TensorBoardLogger(save_dir / "tb" if args.tensorboard else None)
     history_path = save_dir / "history.jsonl"
