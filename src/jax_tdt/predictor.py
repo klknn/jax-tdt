@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
-
-from jax_tdt.layers import FeedForward, build_attention_mask
-from jax_tdt.rope import apply_rope
+from jax.typing import DTypeLike
 from jaxtyping import Array, Float, Int, PyTree, jaxtyped
 from typeguard import typechecked
 
+from jax_tdt.layers import FeedForward, build_attention_mask
+from jax_tdt.rope import apply_rope
+
 
 class ConcatPooler(nn.Module):
-    """Flatten ``(..., context_size, embed_dim)`` windows by concatenation."""
+    """Flatten `(..., context_size, embed_dim)` windows by concatenation."""
 
     context_size: int
     embed_dim: int
@@ -37,7 +36,7 @@ class MultiHeadPosPooler(nn.Module):
     hidden_dim: int = 256
     num_heads: int = 4
     dropout_rate: float = 0.1
-    dtype: Any = jnp.float32
+    dtype: DTypeLike = jnp.float32
 
     @property
     def output_dim(self) -> int:
@@ -56,18 +55,27 @@ class MultiHeadPosPooler(nn.Module):
             (self.context_size, self.num_heads, head_dim),
             jnp.float32,
         )
-        emb = nn.Dropout(rate=self.dropout_rate)(windows, deterministic=deterministic)
-        emb_h = emb.reshape((*emb.shape[:-1], self.num_heads, head_dim))
-        weights = jnp.sum(emb_h * pos.astype(emb_h.dtype), axis=-1) * jnp.asarray(
-            head_dim**-0.5, dtype=emb_h.dtype
+        emb = nn.Dropout(rate=self.dropout_rate)(
+            windows, deterministic=deterministic
         )
+        emb_h = emb.reshape((*emb.shape[:-1], self.num_heads, head_dim))
+        weights = jnp.sum(
+            emb_h * pos.astype(emb_h.dtype), axis=-1
+        ) * jnp.asarray(head_dim**-0.5, dtype=emb_h.dtype)
         pooled = jnp.mean(weights[..., None] * emb_h, axis=-3).reshape(
             (*emb.shape[:-2], self.embed_dim)
         )
-        h = nn.Dense(self.hidden_dim, dtype=self.dtype, param_dtype=jnp.float32, name="out_proj")(
-            pooled
+        h = nn.Dense(
+            self.hidden_dim,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="out_proj",
+        )(pooled)
+        return nn.silu(
+            nn.LayerNorm(
+                dtype=self.dtype, param_dtype=jnp.float32, name="norm"
+            )(h)
         )
-        return nn.silu(nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="norm")(h))
 
 
 class WindowedPredictionNetwork(nn.Module):
@@ -78,11 +86,13 @@ class WindowedPredictionNetwork(nn.Module):
     context_size: int
     pooler: nn.Module
     blank_id: int = 0
-    dtype: Any = jnp.float32
+    dtype: DTypeLike = jnp.float32
 
     def setup(self) -> None:
         if self.context_size < 1:
-            raise ValueError(f"context_size must be >= 1, got {self.context_size}")
+            raise ValueError(
+                f"context_size must be >= 1, got {self.context_size}"
+            )
         self.embedding = nn.Embed(
             num_embeddings=self.vocab_size,
             features=self.embed_dim,
@@ -93,7 +103,7 @@ class WindowedPredictionNetwork(nn.Module):
 
     @property
     def output_dim(self) -> int:
-        return int(getattr(self.pooler, "output_dim"))
+        return int(self.pooler.output_dim)
 
     @jaxtyped(typechecker=typechecked)
     def __call__(
@@ -102,10 +112,15 @@ class WindowedPredictionNetwork(nn.Module):
         deterministic: bool = True,
     ) -> Float[Array, "batch target_plus_1 pred_dim"]:
         batch, target_len = targets.shape
-        prefix = jnp.full((batch, self.context_size), self.blank_id, dtype=targets.dtype)
+        prefix = jnp.full(
+            (batch, self.context_size), self.blank_id, dtype=targets.dtype
+        )
         embedded = self.embedding(jnp.concatenate([prefix, targets], axis=1))
         windows = jnp.stack(
-            [embedded[:, i : i + target_len + 1, :] for i in range(self.context_size)],
+            [
+                embedded[:, i : i + target_len + 1, :]
+                for i in range(self.context_size)
+            ],
             axis=2,
         )
         return self.pooler(windows, deterministic=deterministic)
@@ -121,14 +136,18 @@ class WindowedPredictionNetwork(nn.Module):
                 f"Expected context_tokens.shape[1] == {self.context_size}, "
                 f"got {context_tokens.shape[1]}"
             )
-        return self.pooler(self.embedding(context_tokens), deterministic=deterministic)
+        return self.pooler(
+            self.embedding(context_tokens), deterministic=deterministic
+        )
 
     @jaxtyped(typechecker=typechecked)
     def init_state(
         self,
         batch_size: int,
     ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
-        context = jnp.full((batch_size, self.context_size), self.blank_id, dtype=jnp.int32)
+        context = jnp.full(
+            (batch_size, self.context_size), self.blank_id, dtype=jnp.int32
+        )
         return self.predict_context(context, deterministic=True), context
 
     @jaxtyped(typechecker=typechecked)
@@ -144,15 +163,17 @@ class WindowedPredictionNetwork(nn.Module):
             if self.context_size == 1
             else jnp.concatenate([prev_context[:, 1:], token[:, None]], axis=1)
         )
-        return self.predict_context(new_context, deterministic=deterministic), new_context
+        return self.predict_context(
+            new_context, deterministic=deterministic
+        ), new_context
 
 
-def StatelessPredictionNetwork(
+def build_stateless_predictor(
     vocab_size: int,
     embed_dim: int = 64,
     context_size: int = 2,
     blank_id: int = 0,
-    dtype: Any = jnp.float32,
+    dtype: DTypeLike = jnp.float32,
 ) -> WindowedPredictionNetwork:
     """Compose an embedding-concatenation stateless prediction network."""
     return WindowedPredictionNetwork(
@@ -165,7 +186,7 @@ def StatelessPredictionNetwork(
     )
 
 
-def V2EmbeddingPredictionNetwork(
+def build_v2_embed_predictor(
     vocab_size: int,
     embed_dim: int = 128,
     hidden_dim: int = 256,
@@ -173,7 +194,7 @@ def V2EmbeddingPredictionNetwork(
     num_heads: int = 4,
     dropout_rate: float = 0.1,
     blank_id: int = 0,
-    dtype: Any = jnp.float32,
+    dtype: DTypeLike = jnp.float32,
 ) -> WindowedPredictionNetwork:
     """Compose Google's V2 multi-head position-weighted embedding predictor."""
     return WindowedPredictionNetwork(
@@ -202,7 +223,7 @@ class LSTMPredictionNetwork(nn.Module):
     num_layers: int = 2
     dropout_rate: float = 0.1
     blank_id: int = 0
-    dtype: Any = jnp.float32
+    dtype: DTypeLike = jnp.float32
 
     def setup(self) -> None:
         if self.num_layers < 1:
@@ -238,7 +259,8 @@ class LSTMPredictionNetwork(nn.Module):
         batch = targets.shape[0]
         bos = jnp.full((batch, 1), self.blank_id, dtype=targets.dtype)
         h = self.dropout(
-            self.embedding(jnp.concatenate([bos, targets], axis=1)), deterministic=deterministic
+            self.embedding(jnp.concatenate([bos, targets], axis=1)),
+            deterministic=deterministic,
         )
         for cell in self.cells:
             zeros = jnp.zeros((batch, self.hidden_dim), dtype=h.dtype)
@@ -246,9 +268,13 @@ class LSTMPredictionNetwork(nn.Module):
             if self.is_initializing():
                 cell(init_carry, h[:, 0, :])
             _, y_tm = jax.lax.scan(
-                lambda carry, x_t, _c=cell: _c(carry, x_t), init_carry, jnp.swapaxes(h, 0, 1)
+                lambda carry, x_t, _c=cell: _c(carry, x_t),
+                init_carry,
+                jnp.swapaxes(h, 0, 1),
             )
-            h = self.dropout(jnp.swapaxes(y_tm, 0, 1), deterministic=deterministic)
+            h = self.dropout(
+                jnp.swapaxes(y_tm, 0, 1), deterministic=deterministic
+            )
         return h
 
     @jaxtyped(typechecker=typechecked)
@@ -257,7 +283,9 @@ class LSTMPredictionNetwork(nn.Module):
         batch_size: int,
     ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
         zeros = jnp.zeros((batch_size, self.hidden_dim), dtype=self.dtype)
-        zero_state: PyTree = tuple((zeros, zeros) for _ in range(self.num_layers))
+        zero_state: PyTree = tuple(
+            (zeros, zeros) for _ in range(self.num_layers)
+        )
         bos = jnp.full((batch_size,), self.blank_id, dtype=jnp.int32)
         return self.step(bos, zero_state, deterministic=True)
 
@@ -271,7 +299,7 @@ class LSTMPredictionNetwork(nn.Module):
         carries: tuple[tuple[Array, Array], ...] = state  # type: ignore[assignment]
         h = self.dropout(self.embedding(token), deterministic=deterministic)
         new_carries: list[tuple[Array, Array]] = []
-        for cell, carry_i in zip(self.cells, carries):
+        for cell, carry_i in zip(self.cells, carries, strict=True):
             next_carry, h = cell(carry_i, h)
             new_carries.append(next_carry)
             h = self.dropout(h, deterministic=deterministic)
@@ -279,7 +307,7 @@ class LSTMPredictionNetwork(nn.Module):
 
 
 class _LocalTransformerPredBlock(nn.Module):
-    """Causal local-window Transformer block composing KV-cache attention and :class:`FeedForward`."""
+    """Causal local-window Transformer block composing KV-cache attention and `FeedForward`."""
 
     hidden_dim: int
     num_heads: int
@@ -287,7 +315,7 @@ class _LocalTransformerPredBlock(nn.Module):
     left_context: int
     dropout_rate: float = 0.1
     use_rope: bool = True
-    dtype: Any = jnp.float32
+    dtype: DTypeLike = jnp.float32
 
     def setup(self) -> None:
         if self.hidden_dim % self.num_heads != 0:
@@ -295,7 +323,9 @@ class _LocalTransformerPredBlock(nn.Module):
                 f"hidden_dim ({self.hidden_dim}) must be divisible by num_heads ({self.num_heads})"
             )
         self.head_dim = self.hidden_dim // self.num_heads
-        self.attn_norm = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="attn_norm")
+        self.attn_norm = nn.LayerNorm(
+            dtype=self.dtype, param_dtype=jnp.float32, name="attn_norm"
+        )
         self.qkv_proj = nn.Dense(
             3 * self.hidden_dim,
             use_bias=False,
@@ -304,7 +334,10 @@ class _LocalTransformerPredBlock(nn.Module):
             name="qkv_proj",
         )
         self.out_proj = nn.Dense(
-            self.hidden_dim, dtype=self.dtype, param_dtype=jnp.float32, name="out_proj"
+            self.hidden_dim,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="out_proj",
         )
         self.drop = nn.Dropout(rate=self.dropout_rate)
         self.ffn = FeedForward(
@@ -330,13 +363,25 @@ class _LocalTransformerPredBlock(nn.Module):
             q, k = apply_rope(q), apply_rope(k)
 
         scale = jnp.asarray(self.head_dim**-0.5, dtype=jnp.float32)
-        scores = jnp.einsum("bthd,bshd->bhts", q, k, preferred_element_type=jnp.float32) * scale
+        scores = (
+            jnp.einsum(
+                "bthd,bshd->bhts", q, k, preferred_element_type=jnp.float32
+            )
+            * scale
+        )
         mask = build_attention_mask(
-            jnp.ones((batch, seq_len), dtype=jnp.bool_), causal=True, left_context=self.left_context
+            jnp.ones((batch, seq_len), dtype=jnp.bool_),
+            causal=True,
+            left_context=self.left_context,
         )
         scores = jnp.where(mask, scores, jnp.asarray(-1e9, dtype=jnp.float32))
-        attn = self.drop(jax.nn.softmax(scores, axis=-1).astype(self.dtype), deterministic=deterministic)
-        ctx = jnp.einsum("bhts,bshd->bthd", attn, v).reshape((batch, seq_len, self.hidden_dim))
+        attn = self.drop(
+            jax.nn.softmax(scores, axis=-1).astype(self.dtype),
+            deterministic=deterministic,
+        )
+        ctx = jnp.einsum("bhts,bshd->bthd", attn, v).reshape(
+            (batch, seq_len, self.hidden_dim)
+        )
         x = x + self.drop(self.out_proj(ctx), deterministic=deterministic)
         return x + self.ffn(x, deterministic=deterministic)
 
@@ -369,13 +414,34 @@ class _LocalTransformerPredBlock(nn.Module):
             k_win, v_win, new_k_cache, new_v_cache = k_t, v_t, k_cache, v_cache
 
         scale = jnp.asarray(self.head_dim**-0.5, dtype=jnp.float32)
-        scores = jnp.einsum("bhd,bshd->bhs", q_t[:, 0], k_win, preferred_element_type=jnp.float32) * scale
-        valid = (step_idx + jnp.arange(-self.left_context, 1, dtype=jnp.int32)) >= 0
-        scores = jnp.where(valid[None, None, :], scores, jnp.asarray(-1e9, dtype=jnp.float32))
-        attn = self.drop(jax.nn.softmax(scores, axis=-1).astype(self.dtype), deterministic=deterministic)
-        ctx = jnp.einsum("bhs,bshd->bhd", attn, v_win).reshape((batch, self.hidden_dim))
+        scores = (
+            jnp.einsum(
+                "bhd,bshd->bhs",
+                q_t[:, 0],
+                k_win,
+                preferred_element_type=jnp.float32,
+            )
+            * scale
+        )
+        valid = (
+            step_idx + jnp.arange(-self.left_context, 1, dtype=jnp.int32)
+        ) >= 0
+        scores = jnp.where(
+            valid[None, None, :], scores, jnp.asarray(-1e9, dtype=jnp.float32)
+        )
+        attn = self.drop(
+            jax.nn.softmax(scores, axis=-1).astype(self.dtype),
+            deterministic=deterministic,
+        )
+        ctx = jnp.einsum("bhs,bshd->bhd", attn, v_win).reshape(
+            (batch, self.hidden_dim)
+        )
         x_t = x_t + self.drop(self.out_proj(ctx), deterministic=deterministic)
-        return x_t + self.ffn(x_t, deterministic=deterministic), new_k_cache, new_v_cache
+        return (
+            x_t + self.ffn(x_t, deterministic=deterministic),
+            new_k_cache,
+            new_v_cache,
+        )
 
 
 class LocalTransformerPredictionNetwork(nn.Module):
@@ -391,13 +457,15 @@ class LocalTransformerPredictionNetwork(nn.Module):
     dropout_rate: float = 0.1
     blank_id: int = 0
     use_rope: bool = True
-    dtype: Any = jnp.float32
+    dtype: DTypeLike = jnp.float32
 
     def setup(self) -> None:
         if self.num_layers < 1:
             raise ValueError(f"num_layers must be >= 1, got {self.num_layers}")
         if self.left_context < 0:
-            raise ValueError(f"left_context must be >= 0, got {self.left_context}")
+            raise ValueError(
+                f"left_context must be >= 0, got {self.left_context}"
+            )
         self.embedding = nn.Embed(
             num_embeddings=self.vocab_size,
             features=self.embed_dim,
@@ -406,7 +474,12 @@ class LocalTransformerPredictionNetwork(nn.Module):
             name="token_embed",
         )
         self.in_proj = (
-            nn.Dense(self.hidden_dim, dtype=self.dtype, param_dtype=jnp.float32, name="in_proj")
+            nn.Dense(
+                self.hidden_dim,
+                dtype=self.dtype,
+                param_dtype=jnp.float32,
+                name="in_proj",
+            )
             if self.embed_dim != self.hidden_dim
             else None
         )
@@ -424,7 +497,9 @@ class LocalTransformerPredictionNetwork(nn.Module):
             )
             for i in range(self.num_layers)
         ]
-        self.final_norm = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="final_norm")
+        self.final_norm = nn.LayerNorm(
+            dtype=self.dtype, param_dtype=jnp.float32, name="final_norm"
+        )
 
     @property
     def output_dim(self) -> int:
@@ -442,8 +517,12 @@ class LocalTransformerPredictionNetwork(nn.Module):
         targets: Int[Array, "batch target"],
         deterministic: bool = True,
     ) -> Float[Array, "batch target_plus_1 pred_dim"]:
-        bos = jnp.full((targets.shape[0], 1), self.blank_id, dtype=targets.dtype)
-        h = self._embed_in(jnp.concatenate([bos, targets], axis=1), deterministic)
+        bos = jnp.full(
+            (targets.shape[0], 1), self.blank_id, dtype=targets.dtype
+        )
+        h = self._embed_in(
+            jnp.concatenate([bos, targets], axis=1), deterministic
+        )
         for layer in self.layers:
             h = layer(h, deterministic=deterministic)
         return self.final_norm(h)
@@ -455,9 +534,13 @@ class LocalTransformerPredictionNetwork(nn.Module):
     ) -> tuple[Float[Array, "batch pred_dim"], PyTree]:
         head_dim = self.hidden_dim // self.num_heads
         zeros = jnp.zeros(
-            (batch_size, self.left_context, self.num_heads, head_dim), dtype=self.dtype
+            (batch_size, self.left_context, self.num_heads, head_dim),
+            dtype=self.dtype,
         )
-        zero_state: PyTree = (jnp.int32(0), tuple((zeros, zeros) for _ in range(self.num_layers)))
+        zero_state: PyTree = (
+            jnp.int32(0),
+            tuple((zeros, zeros) for _ in range(self.num_layers)),
+        )
         bos = jnp.full((batch_size,), self.blank_id, dtype=jnp.int32)
         return self.step(bos, zero_state, deterministic=True)
 
@@ -471,7 +554,9 @@ class LocalTransformerPredictionNetwork(nn.Module):
         step_idx, caches = state  # type: ignore[misc]
         h = self._embed_in(token, deterministic)
         new_caches: list[tuple[Array, Array]] = []
-        for layer, (k_cache, v_cache) in zip(self.layers, caches):
-            h, next_k, next_v = layer.step(h, k_cache, v_cache, step_idx, deterministic=deterministic)
+        for layer, (k_cache, v_cache) in zip(self.layers, caches, strict=True):
+            h, next_k, next_v = layer.step(
+                h, k_cache, v_cache, step_idx, deterministic=deterministic
+            )
             new_caches.append((next_k, next_v))
         return self.final_norm(h), (step_idx + jnp.int32(1), tuple(new_caches))

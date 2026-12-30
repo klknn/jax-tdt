@@ -101,8 +101,14 @@ def test_wd_mask_and_muon_routing(scan_layers: bool) -> None:
     assert muon_dims["joiner"]["duration_head"]["kernel"] is None
     assert muon_dims["joiner"]["enc_proj"]["kernel"] is not None
     if scan_layers:
-        assert muon_dims["encoder"]["blocks"]["block"]["ffn1"]["in_proj"]["kernel"] is not None
-        assert muon_dims["encoder"]["blocks"]["block"]["conv"]["dw_conv"]["kernel"] is None
+        assert (
+            muon_dims["encoder"]["blocks"]["block"]["ffn1"]["in_proj"]["kernel"]
+            is not None
+        )
+        assert (
+            muon_dims["encoder"]["blocks"]["block"]["conv"]["dw_conv"]["kernel"]
+            is None
+        )
 
 
 @pytest.mark.parametrize(
@@ -159,13 +165,22 @@ def test_all_optimizers_step_cleanly_on_tdt_model(
 
     # Pure RMSPropW should only track 1 accumulator (nu) instead of 2 (mu + nu)
     if opt_name == "rmspropw" and momentum == 0.0:
-        rms_leaves = sum(x.size for x in jax.tree_util.tree_leaves(state) if hasattr(x, "size"))
+        rms_leaves = sum(
+            x.size
+            for x in jax.tree_util.tree_leaves(state)
+            if hasattr(x, "size")
+        )
         param_count = sum(x.size for x in jax.tree_util.tree_leaves(params))
-        assert rms_leaves < param_count + 100  # 1x param count (+ small scalar counters)
+        assert (
+            rms_leaves < param_count + 100
+        )  # 1x param count (+ small scalar counters)
 
     grads = jax.tree_util.tree_map(lambda x: jnp.ones_like(x) * 0.1, params)
     for _ in range(3):
         updates, state = tx.update(grads, state, params)
         params = optax.apply_updates(params, updates)
 
-    assert all(bool(jnp.all(jnp.isfinite(p))) for p in jax.tree_util.tree_leaves(params))
+    assert all(
+        bool(jnp.all(jnp.isfinite(p)))
+        for p in jax.tree_util.tree_leaves(params)
+    )

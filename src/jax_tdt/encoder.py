@@ -1,28 +1,26 @@
-"""Composition-based Speech Encoders (Transformer & Conformer) with optional ``nn.remat_scan``."""
+"""Composition-based speech encoders (Transformer and Conformer)."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Callable, Sequence
 
 import flax.linen as nn
 import jax.numpy as jnp
+from jax.typing import DTypeLike
+from jaxtyping import Array, Bool, Float, Int, jaxtyped
+from typeguard import typechecked
 
 from jax_tdt.layers import (
     ConformerConvModule,
     Conv2dSubsampling,
     FeedForward,
     MultiHeadSelfAttention,
-    build_attention_mask,
     mask_padded,
-    subsampled_lengths,
 )
-from jaxtyping import Array, Bool, Float, Int, jaxtyped
-from typeguard import typechecked
 
 
 class TransformerEncoderLayer(nn.Module):
-    """Transformer block composing self-attention and GELU feed-forward sublayers."""
+    """Transformer block composing self-attention and GELU feed-forward."""
 
     attn: MultiHeadSelfAttention
     ffn: FeedForward
@@ -34,19 +32,21 @@ class TransformerEncoderLayer(nn.Module):
         padding_mask: Bool[Array, "batch time"],
         deterministic: bool = True,
     ) -> Float[Array, "batch time d_model"]:
-        x = x + self.attn(x, padding_mask=padding_mask, deterministic=deterministic)
+        x = x + self.attn(
+            x, padding_mask=padding_mask, deterministic=deterministic
+        )
         x = x + self.ffn(x, deterministic=deterministic)
         return mask_padded(x, padding_mask)
 
 
 class ConformerEncoderLayer(nn.Module):
-    """Macaron Conformer block composing FFN1, self-attention, depthwise conv, and FFN2."""
+    """Macaron Conformer block composing FFN1, self-attention, conv, and FFN2."""
 
     ffn1: FeedForward
     attn: MultiHeadSelfAttention
     conv: ConformerConvModule
     ffn2: FeedForward
-    dtype: Any = jnp.float32
+    dtype: DTypeLike = jnp.float32
 
     @nn.compact
     @jaxtyped(typechecker=typechecked)
@@ -58,19 +58,25 @@ class ConformerEncoderLayer(nn.Module):
     ) -> Float[Array, "batch time d_model"]:
         half = jnp.asarray(0.5, dtype=x.dtype)
         x = x + half * self.ffn1(x, deterministic=deterministic)
-        x = x + self.attn(x, padding_mask=padding_mask, deterministic=deterministic)
-        x = x + self.conv(x, padding_mask=padding_mask, deterministic=deterministic)
+        x = x + self.attn(
+            x, padding_mask=padding_mask, deterministic=deterministic
+        )
+        x = x + self.conv(
+            x, padding_mask=padding_mask, deterministic=deterministic
+        )
         x = x + half * self.ffn2(x, deterministic=deterministic)
-        x = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="out_norm")(x)
+        x = nn.LayerNorm(
+            dtype=self.dtype, param_dtype=jnp.float32, name="out_norm"
+        )(x)
         return mask_padded(x, padding_mask)
 
 
 class ScannedBlockStack(nn.Module):
-    """Repeat a homogeneous encoder block ``num_layers`` times via ``nn.remat_scan``.
+    """Repeat a homogeneous encoder block via nn.remat_scan.
 
-    Gives constant XLA compile time in depth (stacks parameters along axis 0 with
-    shape ``(num_layers, ...)``) and, when ``remat=True``, rematerializes per-layer
-    activations during backprop for O(1) activation memory in depth.
+    Gives constant XLA compile time in depth (stacks parameters along axis 0
+    with shape (num_layers, ...)) and, when remat=True, rematerializes
+    per-layer activations during backprop for O(1) depth activation memory.
     """
 
     block: nn.Module
@@ -88,7 +94,9 @@ class ScannedBlockStack(nn.Module):
         if self.num_layers < 1:
             raise ValueError(f"num_layers must be >= 1, got {self.num_layers}")
 
-        def _body(blk: nn.Module, carry: tuple[Array, Array]) -> tuple[Array, Array]:
+        def _body(
+            blk: nn.Module, carry: tuple[Array, Array]
+        ) -> tuple[Array, Array]:
             h, mask = carry
             return blk(h, padding_mask=mask, deterministic=deterministic), mask
 
@@ -104,15 +112,11 @@ class ScannedBlockStack(nn.Module):
 
 
 class SpeechEncoder(nn.Module):
-    """Generic composed speech encoder: ``frontend -> blocks -> final_norm``.
-
-    ``blocks`` can be either a :class:`ScannedBlockStack` (for ``nn.remat_scan``)
-    or a sequence of individual block modules.
-    """
+    """Generic composed speech encoder: frontend -> blocks -> final_norm."""
 
     frontend: nn.Module
     blocks: nn.Module | Sequence[nn.Module]
-    dtype: Any = jnp.float32
+    dtype: DTypeLike = jnp.float32
 
     @nn.compact
     @jaxtyped(typechecker=typechecked)
@@ -122,19 +126,58 @@ class SpeechEncoder(nn.Module):
         feat_lengths: Int[Array, "batch"],
         deterministic: bool = True,
     ) -> tuple[Float[Array, "batch sub_time d_model"], Int[Array, "batch"]]:
-        x, enc_lengths = self.frontend(feats, feat_lengths, deterministic=deterministic)
+        x, enc_lengths = self.frontend(
+            feats, feat_lengths, deterministic=deterministic
+        )
         padding_mask = jnp.arange(x.shape[1])[None, :] < enc_lengths[:, None]
         x = mask_padded(x, padding_mask)
         if isinstance(self.blocks, nn.Module):
-            x = self.blocks(x, padding_mask=padding_mask, deterministic=deterministic)
+            x = self.blocks(
+                x, padding_mask=padding_mask, deterministic=deterministic
+            )
         else:
             for block in self.blocks:
-                x = block(x, padding_mask=padding_mask, deterministic=deterministic)
-        x = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="final_norm")(x)
+                x = block(
+                    x, padding_mask=padding_mask, deterministic=deterministic
+                )
+        x = nn.LayerNorm(
+            dtype=self.dtype, param_dtype=jnp.float32, name="final_norm"
+        )(x)
         return mask_padded(x, padding_mask), enc_lengths
 
 
-def TransformerEncoder(
+def _build_speech_encoder(
+    make_block: Callable[[], nn.Module],
+    *,
+    d_model: int,
+    num_layers: int,
+    conv_channels: int,
+    dropout_rate: float,
+    causal: bool,
+    subsampling_factor: int,
+    scan_layers: bool,
+    remat: bool,
+    dtype: DTypeLike,
+) -> SpeechEncoder:
+    frontend = Conv2dSubsampling(
+        d_model=d_model,
+        conv_channels=conv_channels,
+        dropout_rate=dropout_rate,
+        causal=causal,
+        subsampling_factor=subsampling_factor,
+        dtype=dtype,
+    )
+    blocks: nn.Module | Sequence[nn.Module] = (
+        ScannedBlockStack(
+            block=make_block(), num_layers=num_layers, remat=remat
+        )
+        if scan_layers
+        else tuple(make_block() for _ in range(num_layers))
+    )
+    return SpeechEncoder(frontend=frontend, blocks=blocks, dtype=dtype)
+
+
+def build_transformer_encoder(
     d_model: int = 192,
     num_heads: int = 4,
     num_layers: int = 6,
@@ -148,17 +191,9 @@ def TransformerEncoder(
     use_rope: bool = True,
     scan_layers: bool = False,
     remat: bool = False,
-    dtype: Any = jnp.float32,
+    dtype: DTypeLike = jnp.float32,
 ) -> SpeechEncoder:
-    """Compose a speech Transformer :class:`SpeechEncoder`."""
-    frontend = Conv2dSubsampling(
-        d_model=d_model,
-        conv_channels=conv_channels,
-        dropout_rate=dropout_rate,
-        causal=causal,
-        subsampling_factor=subsampling_factor,
-        dtype=dtype,
-    )
+    """Compose a speech Transformer SpeechEncoder."""
 
     def _make_block() -> TransformerEncoderLayer:
         return TransformerEncoderLayer(
@@ -175,15 +210,21 @@ def TransformerEncoder(
             ffn=FeedForward(d_model, d_ff, "gelu", dropout_rate, dtype),
         )
 
-    blocks: nn.Module | Sequence[nn.Module] = (
-        ScannedBlockStack(block=_make_block(), num_layers=num_layers, remat=remat)
-        if scan_layers
-        else tuple(_make_block() for _ in range(num_layers))
+    return _build_speech_encoder(
+        _make_block,
+        d_model=d_model,
+        num_layers=num_layers,
+        conv_channels=conv_channels,
+        dropout_rate=dropout_rate,
+        causal=causal,
+        subsampling_factor=subsampling_factor,
+        scan_layers=scan_layers,
+        remat=remat,
+        dtype=dtype,
     )
-    return SpeechEncoder(frontend=frontend, blocks=blocks, dtype=dtype)
 
 
-def ConformerEncoder(
+def build_conformer_encoder(
     d_model: int = 256,
     num_heads: int = 4,
     num_layers: int = 8,
@@ -198,17 +239,9 @@ def ConformerEncoder(
     use_rope: bool = True,
     scan_layers: bool = False,
     remat: bool = False,
-    dtype: Any = jnp.float32,
+    dtype: DTypeLike = jnp.float32,
 ) -> SpeechEncoder:
-    """Compose a speech Conformer :class:`SpeechEncoder`."""
-    frontend = Conv2dSubsampling(
-        d_model=d_model,
-        conv_channels=conv_channels,
-        dropout_rate=dropout_rate,
-        causal=causal,
-        subsampling_factor=subsampling_factor,
-        dtype=dtype,
-    )
+    """Compose a speech Conformer SpeechEncoder."""
 
     def _make_block() -> ConformerEncoderLayer:
         return ConformerEncoderLayer(
@@ -223,14 +256,22 @@ def ConformerEncoder(
                 use_rope=use_rope,
                 dtype=dtype,
             ),
-            conv=ConformerConvModule(d_model, conv_kernel_size, dropout_rate, causal, dtype),
+            conv=ConformerConvModule(
+                d_model, conv_kernel_size, dropout_rate, causal, dtype
+            ),
             ffn2=FeedForward(d_model, d_ff, "silu", dropout_rate, dtype),
             dtype=dtype,
         )
 
-    blocks: nn.Module | Sequence[nn.Module] = (
-        ScannedBlockStack(block=_make_block(), num_layers=num_layers, remat=remat)
-        if scan_layers
-        else tuple(_make_block() for _ in range(num_layers))
+    return _build_speech_encoder(
+        _make_block,
+        d_model=d_model,
+        num_layers=num_layers,
+        conv_channels=conv_channels,
+        dropout_rate=dropout_rate,
+        causal=causal,
+        subsampling_factor=subsampling_factor,
+        scan_layers=scan_layers,
+        remat=remat,
+        dtype=dtype,
     )
-    return SpeechEncoder(frontend=frontend, blocks=blocks, dtype=dtype)

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import re
 import time
-from pathlib import Path
 
 from jax_tdt.tensorboard import TensorBoardLogger
 
@@ -46,7 +46,9 @@ def sync_once(
             added += 1
 
     if history_path.exists():
-        for raw in history_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        for raw in history_path.read_text(
+            encoding="utf-8", errors="ignore"
+        ).splitlines():
             raw = raw.strip()
             if not raw:
                 continue
@@ -119,7 +121,9 @@ def main() -> None:
     )
     try:
         while True:
-            n = sync_once(logger, history_path, log_path, seen_epochs, seen_updates)
+            n = sync_once(
+                logger, history_path, log_path, seen_epochs, seen_updates
+            )
             if n > 0:
                 print(
                     f"Logged {n} new points (updates={len(seen_updates)}, epochs={len(seen_epochs)})",

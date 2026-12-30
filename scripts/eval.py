@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import time
 from pathlib import Path
+import time
 
 from jax_tdt.checkpoint import load_checkpoint
 from jax_tdt.data import CharTokenizer, load_an4_datasets
@@ -18,7 +18,9 @@ from jax_tdt.metrics import compute_cer, compute_wer
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate TDT model on AN4")
-    parser.add_argument("--checkpoint", type=str, default="checkpoints/best.msgpack")
+    parser.add_argument(
+        "--checkpoint", type=str, default="checkpoints/best.msgpack"
+    )
     parser.add_argument("--data-dir", type=str, default="data")
     parser.add_argument("--beam-size", type=int, default=8)
     parser.add_argument("--max-symbols-per-step", type=int, default=5)
@@ -92,7 +94,9 @@ def main() -> None:
         flush=True,
     )
 
-    print(f"\nSample predictions (first {args.num_examples} AN4 test utterances):")
+    print(
+        f"\nSample predictions (first {args.num_examples} AN4 test utterances):"
+    )
     for i in range(min(args.num_examples, len(test_refs))):
         match = "OK" if test_refs[i] == beam_hyps[i] else "DIFF"
         print(f"  [{match}] REF: {test_refs[i]}")

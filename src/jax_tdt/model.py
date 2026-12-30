@@ -7,25 +7,29 @@ from typing import Any
 
 import flax.linen as nn
 import jax.numpy as jnp
-
-from jax_tdt.encoder import ConformerEncoder, TransformerEncoder
-from jax_tdt.joiner import TDTJoiner
-from jax_tdt.predictor import (
-    LSTMPredictionNetwork,
-    LocalTransformerPredictionNetwork,
-    StatelessPredictionNetwork,
-    V2EmbeddingPredictionNetwork,
-)
-from jax_tdt.protocols import EncoderProtocol, JoinerProtocol, PredictionNetworkProtocol
+from jax.typing import DTypeLike
 from jaxtyping import Array, Float, Int, jaxtyped
 from typeguard import typechecked
 
-_DTYPE_MAP: dict[str, Any] = {"float32": jnp.float32, "bfloat16": jnp.bfloat16}
+from jax_tdt.encoder import build_conformer_encoder, build_transformer_encoder
+from jax_tdt.joiner import TDTJoiner
+from jax_tdt.predictor import (
+    LocalTransformerPredictionNetwork,
+    LSTMPredictionNetwork,
+    build_stateless_predictor,
+    build_v2_embed_predictor,
+)
+from jax_tdt.protocols import Encoder, Joiner, PredictionNetwork
+
+_DTYPE_MAP: dict[str, DTypeLike] = {
+    "float32": jnp.float32,
+    "bfloat16": jnp.bfloat16,
+}
 
 
 @dataclass(frozen=True)
 class TDTConfig:
-    """Configuration for building a :class:`TDTModel`."""
+    """Configuration for building a `TDTModel`."""
 
     vocab_size: int = 28
     blank_id: int = 0
@@ -71,14 +75,14 @@ class TDTConfig:
 class TDTModel(nn.Module):
     """Minimal Flax container wiring protocol-typed encoder, predictor, and joiner.
 
-    Decoders and inference callers invoke ``model.encoder``, ``model.predictor``,
-    and ``model.joiner`` directly on ``params["encoder"]``, ``params["predictor"]``,
-    and ``params["joiner"]``.
+    Decoders and inference callers invoke `model.encoder`, `model.predictor`,
+    and `model.joiner` directly on `params["encoder"]`, `params["predictor"]`,
+    and `params["joiner"]`.
     """
 
-    encoder: EncoderProtocol
-    predictor: PredictionNetworkProtocol
-    joiner: JoinerProtocol
+    encoder: Encoder
+    predictor: PredictionNetwork
+    joiner: Joiner
     durations: tuple[int, ...] = (0, 1, 2, 3, 4)
     blank_id: int = 0
     hat: bool = False
@@ -114,14 +118,18 @@ class TDTModel(nn.Module):
         Float[Array, "batch sub_time target_plus_1 num_durations"],
         Int[Array, "batch"],
     ]:
-        enc_out, enc_lengths = self.encoder(feats, feat_lengths, deterministic=deterministic)
+        enc_out, enc_lengths = self.encoder(
+            feats, feat_lengths, deterministic=deterministic
+        )
         pred_out = self.predictor(targets, deterministic=deterministic)
-        token_logits, duration_logits = self.joiner(enc_out, pred_out, deterministic=deterministic)
+        token_logits, duration_logits = self.joiner(
+            enc_out, pred_out, deterministic=deterministic
+        )
         return token_logits, duration_logits, enc_lengths
 
 
 def build_tdt_model(config: TDTConfig) -> TDTModel:
-    """Compose a :class:`TDTModel` from :class:`TDTConfig`."""
+    """Compose a `TDTModel` from `TDTConfig`."""
     if config.compute_dtype not in _DTYPE_MAP:
         raise ValueError(
             f"Unsupported compute_dtype {config.compute_dtype!r}; expected 'float32' or 'bfloat16'"
@@ -145,9 +153,11 @@ def build_tdt_model(config: TDTConfig) -> TDTModel:
         dtype=dtype,
     )
     if config.encoder_type == "transformer":
-        encoder: EncoderProtocol = TransformerEncoder(**enc_kwargs)
+        encoder: Encoder = build_transformer_encoder(**enc_kwargs)
     elif config.encoder_type == "conformer":
-        encoder = ConformerEncoder(**enc_kwargs, conv_kernel_size=config.conv_kernel_size)
+        encoder = build_conformer_encoder(
+            **enc_kwargs, conv_kernel_size=config.conv_kernel_size
+        )
     else:
         raise ValueError(
             f"Unknown encoder_type {config.encoder_type!r}; expected 'transformer' or 'conformer'"
@@ -160,11 +170,11 @@ def build_tdt_model(config: TDTConfig) -> TDTModel:
         dtype=dtype,
     )
     if config.predictor_type == "stateless":
-        predictor: PredictionNetworkProtocol = StatelessPredictionNetwork(
+        predictor: PredictionNetwork = build_stateless_predictor(
             **pred_base, context_size=config.pred_context_size
         )
     elif config.predictor_type == "v2_embed":
-        predictor = V2EmbeddingPredictionNetwork(
+        predictor = build_v2_embed_predictor(
             **pred_base,
             hidden_dim=config.pred_hidden_dim,
             context_size=config.pred_context_size,

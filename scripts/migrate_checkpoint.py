@@ -29,7 +29,9 @@ def _remap_ffn(layer: dict[str, Any], prefix: str) -> dict[str, Any]:
     }
 
 
-def _remap_encoder(enc: dict[str, Any], encoder_type: str, num_layers: int) -> dict[str, Any]:
+def _remap_encoder(
+    enc: dict[str, Any], encoder_type: str, num_layers: int
+) -> dict[str, Any]:
     if "frontend" in enc:
         return enc  # Already migrated
     out: dict[str, Any] = {
@@ -58,7 +60,9 @@ def _remap_encoder(enc: dict[str, Any], encoder_type: str, num_layers: int) -> d
     return out
 
 
-def _remap_predictor(pred: dict[str, Any], predictor_type: str, num_layers: int) -> dict[str, Any]:
+def _remap_predictor(
+    pred: dict[str, Any], predictor_type: str, num_layers: int
+) -> dict[str, Any]:
     if predictor_type == "v2_embed" and "pooler" not in pred:
         return {
             "token_embed": pred["token_embed"],
@@ -84,7 +88,7 @@ def _remap_predictor(pred: dict[str, Any], predictor_type: str, num_layers: int)
 
 def migrate_checkpoint(src: Path, dst: Path) -> None:
     meta_src = src.with_suffix(".json")
-    with open(meta_src, "r", encoding="utf-8") as f:
+    with open(meta_src, encoding="utf-8") as f:
         meta = json.load(f)
 
     mcfg_dict = dict(meta["model_config"])
@@ -94,12 +98,18 @@ def migrate_checkpoint(src: Path, dst: Path) -> None:
 
     # Decode raw msgpack dict (preserves exact nested structure & array leaves)
     with open(src, "rb") as f:
-        raw_params = cast(dict[str, Any], serialization.msgpack_restore(f.read()))
+        raw_params = cast(
+            dict[str, Any], serialization.msgpack_restore(f.read())
+        )
 
     migrated = {
-        "encoder": _remap_encoder(raw_params["encoder"], model_cfg.encoder_type, model_cfg.num_layers),
+        "encoder": _remap_encoder(
+            raw_params["encoder"], model_cfg.encoder_type, model_cfg.num_layers
+        ),
         "predictor": _remap_predictor(
-            raw_params["predictor"], model_cfg.predictor_type, model_cfg.pred_num_layers
+            raw_params["predictor"],
+            model_cfg.predictor_type,
+            model_cfg.pred_num_layers,
         ),
         "joiner": raw_params["joiner"],
     }
@@ -129,10 +139,20 @@ def migrate_checkpoint(src: Path, dst: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Migrate legacy TDT checkpoint to composed layout")
-    parser.add_argument("src", type=Path, help="Path to source .msgpack checkpoint")
-    parser.add_argument("dst", type=Path, nargs="?", default=None, help="Output .msgpack path")
-    parser.add_argument("--in-place", action="store_true", help="Overwrite src checkpoint atomically")
+    parser = argparse.ArgumentParser(
+        description="Migrate legacy TDT checkpoint to composed layout"
+    )
+    parser.add_argument(
+        "src", type=Path, help="Path to source .msgpack checkpoint"
+    )
+    parser.add_argument(
+        "dst", type=Path, nargs="?", default=None, help="Output .msgpack path"
+    )
+    parser.add_argument(
+        "--in-place",
+        action="store_true",
+        help="Overwrite src checkpoint atomically",
+    )
     args = parser.parse_args()
 
     dst = args.src if args.in_place else args.dst

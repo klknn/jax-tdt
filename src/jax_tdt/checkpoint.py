@@ -3,22 +3,22 @@
 from __future__ import annotations
 
 import dataclasses
+from dataclasses import dataclass
 import json
 import os
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import flax.serialization as serialization
 import jax
 import jax.numpy as jnp
+from jaxtyping import PRNGKeyArray, PyTree
 
 from jax_tdt.data import CharTokenizer
 from jax_tdt.features import FeatureConfig
 from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
-from jax_tdt.protocols import TokenizerProtocol
+from jax_tdt.protocols import Tokenizer
 from jax_tdt.tokenizer import SentencePieceTokenizer
-from jaxtyping import PRNGKeyArray, PyTree
 
 
 @dataclass(frozen=True)
@@ -29,7 +29,7 @@ class LoadedCheckpoint:
     model_config: TDTConfig
     feature_config: FeatureConfig
     params: PyTree
-    tokenizer: TokenizerProtocol
+    tokenizer: Tokenizer
     spm_model_path: Path | None
     metadata: dict[str, Any]
 
@@ -77,7 +77,7 @@ def _resolve_tokenizer(
     ckpt_path: Path,
     meta: dict[str, Any],
     spm_model_override: str | os.PathLike[str] | None = None,
-) -> tuple[TokenizerProtocol, Path | None]:
+) -> tuple[Tokenizer, Path | None]:
     if spm_model_override is not None:
         spm_path = Path(spm_model_override)
         return SentencePieceTokenizer(spm_path), spm_path
@@ -101,7 +101,7 @@ def load_checkpoint(
     """Load a saved TDT model checkpoint, configs, and matching tokenizer."""
     ckpt_path = Path(path)
     meta_path = ckpt_path.with_suffix(".json")
-    with open(meta_path, "r", encoding="utf-8") as f:
+    with open(meta_path, encoding="utf-8") as f:
         meta = json.load(f)
 
     mcfg_dict = dict(meta["model_config"])
@@ -182,7 +182,7 @@ def load_train_state(
     opt_state_template: Any,
     rng_template: PRNGKeyArray,
 ) -> tuple[PyTree, PyTree, Any, PRNGKeyArray, dict[str, Any]]:
-    """Restore full resumable training state saved by :func:`save_train_state`."""
+    """Restore full resumable training state saved by `save_train_state`."""
     state_path = Path(path)
     template = {
         "params": params_template,
@@ -192,7 +192,7 @@ def load_train_state(
     }
     with open(state_path, "rb") as f:
         restored = serialization.from_bytes(template, f.read())
-    with open(state_path.with_suffix(".json"), "r", encoding="utf-8") as f:
+    with open(state_path.with_suffix(".json"), encoding="utf-8") as f:
         meta = json.load(f)
 
     return (

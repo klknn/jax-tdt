@@ -19,7 +19,6 @@ import functools
 
 import jax
 import jax.numpy as jnp
-
 from jaxtyping import Array, Float, Int, jaxtyped
 from typeguard import typechecked
 
@@ -48,7 +47,9 @@ def _log_semiring_affine_scan(
 
     Uses jax.lax.associative_scan in O(log U) parallel depth.
     """
-    a_elems = jnp.concatenate([jnp.array([_NEG_INF], dtype=bias.dtype), weights], axis=0)
+    a_elems = jnp.concatenate(
+        [jnp.array([_NEG_INF], dtype=bias.dtype), weights], axis=0
+    )
     b_elems = bias
 
     def combine(
@@ -156,7 +157,9 @@ def _tdt_backward_single(
     pos_durations = tuple((k, d) for k, d in enumerate(durations) if d > 0)
 
     u_grid = jnp.arange(u_plus_1)
-    terminal_row = jnp.where(u_grid == target_len, jnp.array(0.0, dtype=dtype), _NEG_INF)
+    terminal_row = jnp.where(
+        u_grid == target_len, jnp.array(0.0, dtype=dtype), _NEG_INF
+    )
     neginf_row = jnp.full((u_plus_1,), _NEG_INF, dtype=dtype)
 
     # beta_T is terminal_row if input_len == t_max else -inf
@@ -203,7 +206,9 @@ def _tdt_backward_single(
         )
 
         # Shift buffer for step t - 1
-        prev_next_beta = jnp.concatenate([beta_t[None, :], next_beta[:-1]], axis=0)
+        prev_next_beta = jnp.concatenate(
+            [beta_t[None, :], next_beta[:-1]], axis=0
+        )
         return prev_next_beta, beta_t
 
     _, beta_seq = jax.lax.scan(
@@ -251,8 +256,7 @@ def _prepare_sample_log_probs(
     hat: bool = False,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     """Compute normalized token/duration log-probs and extract blank/emit slices."""
-    t_max, u_plus_1, _ = token_logits.shape
-    u_max = u_plus_1 - 1
+    _, u_plus_1, _ = token_logits.shape
 
     if hat:
         log_p_tok = hat_token_log_probs(token_logits, blank_id=blank_id)
@@ -271,10 +275,19 @@ def _prepare_sample_log_probs(
     u_idx = jnp.arange(u_plus_1)
     gathered_emit = log_p_tok_under[:, u_idx, padded_targets]  # (T, U+1)
 
-    valid_u_emit = u_idx < target_len  # (U+1,), False for u >= U_b (including u = U_max)
+    valid_u_emit = (
+        u_idx < target_len
+    )  # (U+1,), False for u >= U_b (including u = U_max)
     log_p_emit = jnp.where(valid_u_emit[None, :], gathered_emit, _NEG_INF)
 
-    return log_p_tok, log_p_dur, log_p_blank, log_p_emit, padded_targets, valid_u_emit
+    return (
+        log_p_tok,
+        log_p_dur,
+        log_p_blank,
+        log_p_emit,
+        padded_targets,
+        valid_u_emit,
+    )
 
 
 def _tdt_loss_single_fwd(
@@ -293,8 +306,15 @@ def _tdt_loss_single_fwd(
     tok_f32 = token_logits.astype(jnp.float32)
     dur_f32 = duration_logits.astype(jnp.float32)
 
-    log_p_tok, log_p_dur, log_p_blank, log_p_emit, padded_targets, valid_u_emit = (
-        _prepare_sample_log_probs(tok_f32, dur_f32, targets, target_len, blank_id, sigma, hat=hat)
+    (
+        log_p_tok,
+        log_p_dur,
+        log_p_blank,
+        log_p_emit,
+        padded_targets,
+        valid_u_emit,
+    ) = _prepare_sample_log_probs(
+        tok_f32, dur_f32, targets, target_len, blank_id, sigma, hat=hat
     )
     log_not_b = jax.nn.log_sigmoid(-tok_f32[:, :, blank_id])
     alpha, log_z = _tdt_forward_single(
@@ -342,7 +362,6 @@ def _tdt_loss_single_bwd(
     ) = residuals
 
     t_max, u_plus_1, vocab_size = log_p_tok.shape
-    num_durations = log_p_dur.shape[-1]
     d_max = max(durations)
 
     beta_all = _tdt_backward_single(
@@ -363,7 +382,11 @@ def _tdt_loss_single_bwd(
 
     def safe_exp_posterior(log_weight: Array, mask: Array) -> Array:
         # Guard against -inf - (-inf) and zero out invalid positions
-        val = jnp.where(mask & jnp.isfinite(log_weight) & jnp.isfinite(log_z), log_weight - log_z, _NEG_INF)
+        val = jnp.where(
+            mask & jnp.isfinite(log_weight) & jnp.isfinite(log_z),
+            log_weight - log_z,
+            _NEG_INF,
+        )
         return jnp.where(mask, jnp.exp(val), 0.0)
 
     g_blank_total = jnp.zeros((t_max, u_plus_1), dtype=jnp.float32)
@@ -378,7 +401,9 @@ def _tdt_loss_single_bwd(
 
         # Blank transition (only valid for d > 0)
         if d > 0:
-            log_post_blank_d = alpha + log_p_blank + log_p_dur[:, :, k] + beta_td
+            log_post_blank_d = (
+                alpha + log_p_blank + log_p_dur[:, :, k] + beta_td
+            )
             post_blank_d = safe_exp_posterior(log_post_blank_d, valid_state)
         else:
             post_blank_d = jnp.zeros((t_max, u_plus_1), dtype=jnp.float32)
@@ -389,7 +414,9 @@ def _tdt_loss_single_bwd(
             axis=1,
         )
         log_post_emit_d = alpha + log_p_emit + log_p_dur[:, :, k] + beta_td_u1
-        post_emit_d = emit_scale * safe_exp_posterior(log_post_emit_d, valid_emit_state)
+        post_emit_d = emit_scale * safe_exp_posterior(
+            log_post_emit_d, valid_emit_state
+        )
 
         g_blank_total = g_blank_total + post_blank_d
         g_emit_total = g_emit_total + post_emit_d
@@ -397,7 +424,9 @@ def _tdt_loss_single_bwd(
 
     # Closed-form gradient wrt token logits
     total_mass = g_blank_total + g_emit_total  # (T, U+1)
-    emit_one_hot = jax.nn.one_hot(padded_targets, vocab_size, dtype=jnp.float32)  # (U+1, V)
+    emit_one_hot = jax.nn.one_hot(
+        padded_targets, vocab_size, dtype=jnp.float32
+    )  # (U+1, V)
 
     if hat:
         # HAT factorization: blank uses sigmoid(s_b), non-blank uses softmax(s_{v!=b}).
@@ -409,13 +438,17 @@ def _tdt_loss_single_bwd(
             q * g_emit_total[:, :, None]
             - g_emit_total[:, :, None] * emit_one_hot[None, :, :]
         )
-        grad_tok = grad_tok.at[:, :, blank_id].set(b * total_mass - g_blank_total)
+        grad_tok = grad_tok.at[:, :, blank_id].set(
+            b * total_mass - g_blank_total
+        )
     else:
         # Standard softmax TDT (Eq. 14 / Eq. 17 in Xu et al. 2023)
         p_tok = jnp.exp(log_p_tok)  # (T, U+1, V)
         grad_tok = p_tok * total_mass[:, :, None]
         grad_tok = grad_tok.at[:, :, blank_id].add(-g_blank_total)
-        grad_tok = grad_tok - g_emit_total[:, :, None] * emit_one_hot[None, :, :]
+        grad_tok = (
+            grad_tok - g_emit_total[:, :, None] * emit_one_hot[None, :, :]
+        )
     grad_tok = jnp.where(valid_state[:, :, None], grad_tok, 0.0)
 
     # Closed-form gradient wrt duration logits
@@ -477,7 +510,9 @@ def _validate_durations(durations: tuple[int, ...], num_durations: int) -> None:
     if len(set(durations)) != len(durations):
         raise ValueError(f"durations must be unique, got {durations}")
     if max(durations) < 1:
-        raise ValueError(f"durations must include at least one positive duration, got {durations}")
+        raise ValueError(
+            f"durations must include at least one positive duration, got {durations}"
+        )
 
 
 @jaxtyped(typechecker=typechecked)
@@ -497,19 +532,19 @@ def tdt_loss(
 
     Args:
         token_logits: Pre-softmax token logits (including blank).
-        duration_logits: Pre-softmax duration logits aligned with ``durations``.
+        duration_logits: Pre-softmax duration logits aligned with `durations`.
         targets: Target label sequences (non-blank token IDs, padded on the right).
         input_lengths: Valid encoder frame lengths per example (1 <= T_b <= time).
         target_lengths: Valid target lengths per example (0 <= U_b <= target).
         durations: Supported integer frame durations; must contain 0 and >= 1 positive value.
-        blank_id: Index of the blank token in ``vocab``.
+        blank_id: Index of the blank token in `vocab`.
         sigma: Logit under-normalization constant (Xu et al., Sec. 3.3). Encourages longer durations.
         fastemit_lambda: FastEmit gradient boost factor for non-blank emissions.
         hat: If True, use Hybrid Autoregressive Transducer (HAT) factorization
             (sigmoid for blank, independent softmax for non-blank labels).
 
     Returns:
-        Per-example TDT negative log-likelihood loss of shape ``(batch,)``.
+        Per-example TDT negative log-likelihood loss of shape `(batch,)`.
     """
     _validate_durations(durations, duration_logits.shape[-1])
     if targets.shape[1] + 1 != token_logits.shape[2]:
@@ -518,7 +553,9 @@ def tdt_loss(
             f"got {token_logits.shape[2]} vs {targets.shape[1]} + 1"
         )
     if not (0 <= blank_id < token_logits.shape[-1]):
-        raise ValueError(f"blank_id={blank_id} out of range [0, {token_logits.shape[-1]})")
+        raise ValueError(
+            f"blank_id={blank_id} out of range [0, {token_logits.shape[-1]})"
+        )
 
     return jax.vmap(
         _tdt_loss_single,

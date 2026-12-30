@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
-import json
-import os
-import tarfile
-import urllib.request
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+import json
+import os
 from pathlib import Path
+import tarfile
 from typing import SupportsIndex
+import urllib.request
 
 import grain.python as pygrain
 import numpy as np
 import soundfile as sf
 
 from jax_tdt.data import Batch, Utterance, collate_utterances
-from jax_tdt.features import FeatureConfig, LogMelFeatureExtractor, speed_perturb
-from jax_tdt.protocols import FeatureExtractorProtocol, TokenizerProtocol
+from jax_tdt.features import (
+    FeatureConfig,
+    LogMelFeatureExtractor,
+    speed_perturb,
+)
+from jax_tdt.protocols import FeatureExtractor, Tokenizer
 
 LIBRISPEECH_BASE_URL = "https://www.openslr.org/resources/12"
 LIBRISPEECH_SPLITS = (
@@ -85,7 +89,7 @@ def parse_librispeech_split(
 
     all_records: list[LibriSpeechRecord] = []
     if use_cache and cache_path.exists():
-        with open(cache_path, "r", encoding="utf-8") as f:
+        with open(cache_path, encoding="utf-8") as f:
             cached = json.load(f)
         for item in cached:
             all_records.append(
@@ -102,7 +106,7 @@ def parse_librispeech_split(
         for trans_file in sorted(root.rglob("*.trans.txt")):
             chapter_dir = trans_file.parent
             speaker = chapter_dir.parent.name
-            with open(trans_file, "r", encoding="utf-8") as f:
+            with open(trans_file, encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
@@ -168,8 +172,8 @@ class _ExtractUtteranceTransform(pygrain.RandomMapTransform):
 
     def __init__(
         self,
-        tokenizer: TokenizerProtocol,
-        feature_extractor: FeatureExtractorProtocol,
+        tokenizer: Tokenizer,
+        feature_extractor: FeatureExtractor,
         speed_factors: tuple[float, ...] = (1.0,),
     ) -> None:
         self._tokenizer = tokenizer
@@ -189,13 +193,22 @@ class _ExtractUtteranceTransform(pygrain.RandomMapTransform):
                 f"Expected {self._extractor.sample_rate}Hz audio, got {sr}Hz in {element.audio_path}"
             )
         if len(self._speed_factors) > 1:
-            factor = float(self._speed_factors[int(rng.integers(0, len(self._speed_factors)))])
+            factor = float(
+                self._speed_factors[
+                    int(rng.integers(0, len(self._speed_factors)))
+                ]
+            )
             wav = speed_perturb(wav, factor)
-        elif len(self._speed_factors) == 1 and abs(self._speed_factors[0] - 1.0) > 1e-6:
+        elif (
+            len(self._speed_factors) == 1
+            and abs(self._speed_factors[0] - 1.0) > 1e-6
+        ):
             wav = speed_perturb(wav, self._speed_factors[0])
 
         feats = self._extractor(wav)
-        target_ids = np.array(self._tokenizer.encode(element.text), dtype=np.int32)
+        target_ids = np.array(
+            self._tokenizer.encode(element.text), dtype=np.int32
+        )
         return Utterance(
             utt_id=element.utt_id,
             speaker=element.speaker,
@@ -209,15 +222,15 @@ class _ExtractedLibriSpeechSource(pygrain.RandomAccessDataSource):
     """Thread-safe pygrain data source performing FLAC decode + fbank inside ReadOptions threads.
 
     Running audio decoding, speed perturbation, and Log-Mel extraction inside
-    ``__getitem__`` allows ``pygrain.ReadOptions(num_threads=...)`` to parallelize
+    `__getitem__` allows `pygrain.ReadOptions(num_threads=...)` to parallelize
     CPU preprocessing across threads with zero multiprocessing pickling overhead.
     """
 
     def __init__(
         self,
         records: Sequence[LibriSpeechRecord],
-        tokenizer: TokenizerProtocol,
-        feature_extractor: FeatureExtractorProtocol,
+        tokenizer: Tokenizer,
+        feature_extractor: FeatureExtractor,
         speed_factors: tuple[float, ...] = (1.0,),
         epoch_seed: int = 42,
     ) -> None:
@@ -242,13 +255,22 @@ class _ExtractedLibriSpeechSource(pygrain.RandomAccessDataSource):
             )
         if len(self._speed_factors) > 1:
             rng = np.random.default_rng([self._epoch_seed, idx])
-            factor = float(self._speed_factors[int(rng.integers(0, len(self._speed_factors)))])
+            factor = float(
+                self._speed_factors[
+                    int(rng.integers(0, len(self._speed_factors)))
+                ]
+            )
             wav = speed_perturb(wav, factor)
-        elif len(self._speed_factors) == 1 and abs(self._speed_factors[0] - 1.0) > 1e-6:
+        elif (
+            len(self._speed_factors) == 1
+            and abs(self._speed_factors[0] - 1.0) > 1e-6
+        ):
             wav = speed_perturb(wav, self._speed_factors[0])
 
         feats = self._extractor(wav)
-        target_ids = np.array(self._tokenizer.encode(element.text), dtype=np.int32)
+        target_ids = np.array(
+            self._tokenizer.encode(element.text), dtype=np.int32
+        )
         return Utterance(
             utt_id=element.utt_id,
             speaker=element.speaker,
@@ -259,13 +281,13 @@ class _ExtractedLibriSpeechSource(pygrain.RandomAccessDataSource):
 
 
 class GrainLibriSpeechDataLoader:
-    """Lazy pygrain dataloader for LibriSpeech satisfying :class:`DataLoaderProtocol`."""
+    """Lazy pygrain dataloader for LibriSpeech satisfying `DataLoader`."""
 
     def __init__(
         self,
         records: Sequence[LibriSpeechRecord],
-        tokenizer: TokenizerProtocol,
-        feature_extractor: FeatureExtractorProtocol | None = None,
+        tokenizer: Tokenizer,
+        feature_extractor: FeatureExtractor | None = None,
         batch_size: int = 8,
         shuffle: bool = True,
         bucket_sort: bool = True,
@@ -281,7 +303,9 @@ class GrainLibriSpeechDataLoader:
         self._records = list(records)
         self._source = LibriSpeechDataSource(self._records)
         self._tokenizer = tokenizer
-        self._extractor = feature_extractor or LogMelFeatureExtractor(FeatureConfig())
+        self._extractor = feature_extractor or LogMelFeatureExtractor(
+            FeatureConfig()
+        )
         self._batch_size = batch_size
         self._shuffle = shuffle
         self._bucket_sort = bucket_sort
@@ -301,11 +325,17 @@ class GrainLibriSpeechDataLoader:
             return n // self._batch_size
         return (n + self._batch_size - 1) // self._batch_size
 
-    def _epoch_ordered_records(self, epoch_seed: int) -> list[LibriSpeechRecord]:
+    def _epoch_ordered_records(
+        self, epoch_seed: int
+    ) -> list[LibriSpeechRecord]:
         """Group utterances of similar duration with random jitter, then shuffle batches."""
         rng = np.random.default_rng(epoch_seed)
-        durations = np.array([r.duration_sec for r in self._records], dtype=np.float32)
-        noisy = durations + rng.uniform(-1.0, 1.0, size=len(durations)).astype(np.float32)
+        durations = np.array(
+            [r.duration_sec for r in self._records], dtype=np.float32
+        )
+        noisy = durations + rng.uniform(-1.0, 1.0, size=len(durations)).astype(
+            np.float32
+        )
         order = np.argsort(noisy)
 
         bsz = self._batch_size
@@ -341,12 +371,14 @@ class GrainLibriSpeechDataLoader:
             sampler_shuffle = self._shuffle
 
         if self._worker_count == 0:
-            epoch_source: pygrain.RandomAccessDataSource = _ExtractedLibriSpeechSource(
-                epoch_records,
-                tokenizer=self._tokenizer,
-                feature_extractor=self._extractor,
-                speed_factors=self._speed_factors,
-                epoch_seed=epoch_seed,
+            epoch_source: pygrain.RandomAccessDataSource = (
+                _ExtractedLibriSpeechSource(
+                    epoch_records,
+                    tokenizer=self._tokenizer,
+                    feature_extractor=self._extractor,
+                    speed_factors=self._speed_factors,
+                    epoch_seed=epoch_seed,
+                )
             )
             ops: list[pygrain.Transformation | pygrain.Operation] = [
                 pygrain.Batch(

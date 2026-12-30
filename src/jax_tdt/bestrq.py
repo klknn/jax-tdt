@@ -1,12 +1,12 @@
 """BEST-RQ (BERT-based Speech pre-Training with Random-Projection Quantizer).
 
 Implements Chiu et al. (ICML 2022) / Lingvo-Praxis style self-supervised pretraining
-for our composed :class:`~jax_tdt.encoder.SpeechEncoder` (both streaming causal and
-bidirectional Conformer/Transformer backbones):
+for our composed `SpeechEncoder` (both streaming causal and bidirectional
+Conformer/Transformer backbones):
 
 - Frozen Xavier-uniform random projection matrix + L2-normalized standard-normal codebook(s).
-- Input frame stacking matched to ``subsampling_factor`` (e.g. 8x -> 8*80 = 640 dim).
-- Span masking on raw Log-Mel frames replaced with Gaussian noise ``N(0, 0.1)``.
+- Input frame stacking matched to `subsampling_factor` (e.g. 8x -> 8*80 = 640 dim).
+- Span masking on raw Log-Mel frames replaced with Gaussian noise `N(0, 0.1)`.
 - Masked cross-entropy loss computed strictly over fully masked valid subsampled frames
   (zero target leakage across Conv2D subsampling, compatible with both causal & offline encoders).
 """
@@ -14,15 +14,15 @@ bidirectional Conformer/Transformer backbones):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
-
-from jax_tdt.protocols import EncoderProtocol
+from jax.typing import DTypeLike
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray, jaxtyped
 from typeguard import typechecked
+
+from jax_tdt.protocols import Encoder
 
 
 @dataclass(frozen=True)
@@ -33,7 +33,9 @@ class BestRQConfig:
     codebook_size: int = 8192
     codebook_dim: int = 16
     mask_prob: float = 0.015
-    mask_length: int = 40  # raw 10ms frames (= 400ms span; p=0.015, L=40 -> ~45% masked)
+    mask_length: int = (
+        40  # raw 10ms frames (= 400ms span; p=0.015, L=40 -> ~45% masked)
+    )
     noise_std: float = 0.1
     subsampling_factor: int = 8
     input_feat_dim: int = 80
@@ -85,16 +87,18 @@ class RandomProjectionQuantizer:
         stride: int,
         causal: bool = False,
     ) -> Int[Array, "batch codebooks sub_time"]:
-        """Stack ``stride`` consecutive raw frames and return nearest codebook indices.
+        """Stack `stride` consecutive raw frames and return nearest codebook indices.
 
-        When ``causal=True``, left-pads by ``stride - 1`` frames so subsampled frame ``s``
-        stacks raw frames ``[s*stride - (stride - 1) .. s*stride]`` (aligned with the causal
-        Conv2D frontend's anchor at ``s*stride``, avoiding future-frame target leakage).
+        When `causal=True`, left-pads by `stride - 1` frames so subsampled frame `s`
+        stacks raw frames `[s*stride - (stride - 1) .. s*stride]` (aligned with the causal
+        Conv2D frontend's anchor at `s*stride`, avoiding future-frame target leakage).
         """
         batch, raw_t, feat_dim = feats.shape
         sub_t = raw_t // stride
         if causal and stride > 1:
-            padded = jnp.pad(feats.astype(jnp.float32), ((0, 0), (stride - 1, 0), (0, 0)))
+            padded = jnp.pad(
+                feats.astype(jnp.float32), ((0, 0), (stride - 1, 0), (0, 0))
+            )
             trimmed = padded[:, : sub_t * stride, :]
         else:
             trimmed = feats[:, : sub_t * stride, :].astype(jnp.float32)
@@ -102,7 +106,9 @@ class RandomProjectionQuantizer:
 
         # Project and L2-normalize (unit-norm Euclidean argmin == cosine argmax)
         proj = jnp.einsum("bti,cid->bctd", stacked, self.proj_matrix)
-        proj_norm = proj / jnp.maximum(jnp.linalg.norm(proj, axis=-1, keepdims=True), 1e-8)
+        proj_norm = proj / jnp.maximum(
+            jnp.linalg.norm(proj, axis=-1, keepdims=True), 1e-8
+        )
         sim = jnp.einsum("bctd,ckd->bctk", proj_norm, self.codebook)
         return jax.lax.stop_gradient(jnp.argmax(sim, axis=-1).astype(jnp.int32))
 
@@ -125,40 +131,61 @@ def apply_bestrq_mask(
     """Apply BEST-RQ span masking on raw Log-Mel frames with Gaussian noise replacement.
 
     Returns:
-        masked_feats: Input features with masked valid frames replaced by ``N(0, noise_std)``.
-        masked_sub: Boolean mask ``(batch, time // stride)`` that is ``True`` only for
-            valid subsampled frames whose entire ``stride``-frame raw block was masked.
+        masked_feats: Input features with masked valid frames replaced by `N(0, noise_std)`.
+        masked_sub: Boolean mask `(batch, time // stride)` that is `True` only for
+            valid subsampled frames whose entire `stride`-frame raw block was masked.
     """
     batch, raw_t, feat_dim = feats.shape
     k_start, k_noise = jax.random.split(rng)
 
     valid_raw = jnp.arange(raw_t)[None, :] < feat_lengths[:, None]  # (B, T)
-    starts = (jax.random.uniform(k_start, (batch, raw_t)) < mask_prob) & valid_raw
+    starts = (
+        jax.random.uniform(k_start, (batch, raw_t)) < mask_prob
+    ) & valid_raw
 
     # Expand each sampled start forward by `mask_length` frames via prefix sums
     starts_i = starts.astype(jnp.int32)
     csum = jnp.cumsum(starts_i, axis=1)
-    shifted = jnp.concatenate(
-        [jnp.zeros((batch, min(mask_length, raw_t)), dtype=jnp.int32), csum[:, :-mask_length]],
-        axis=1,
-    ) if mask_length < raw_t else jnp.zeros_like(csum)
+    shifted = (
+        jnp.concatenate(
+            [
+                jnp.zeros((batch, min(mask_length, raw_t)), dtype=jnp.int32),
+                csum[:, :-mask_length],
+            ],
+            axis=1,
+        )
+        if mask_length < raw_t
+        else jnp.zeros_like(csum)
+    )
     raw_mask = ((csum - shifted) > 0) & valid_raw  # (B, T)
 
-    noise = jax.random.normal(k_noise, (batch, raw_t, feat_dim), dtype=feats.dtype) * jnp.asarray(
-        noise_std, dtype=feats.dtype
-    )
+    noise = jax.random.normal(
+        k_noise, (batch, raw_t, feat_dim), dtype=feats.dtype
+    ) * jnp.asarray(noise_std, dtype=feats.dtype)
     masked_feats = jnp.where(raw_mask[:, :, None], noise, feats)
     # Keep padded tail strictly zero
-    masked_feats = jnp.where(valid_raw[:, :, None], masked_feats, jnp.asarray(0.0, dtype=feats.dtype))
+    masked_feats = jnp.where(
+        valid_raw[:, :, None], masked_feats, jnp.asarray(0.0, dtype=feats.dtype)
+    )
 
     sub_t = raw_t // stride
     if causal and stride > 1:
-        padded_mask = jnp.pad(raw_mask, ((0, 0), (stride - 1, 0)), constant_values=False)
-        block_mask = padded_mask[:, : sub_t * stride].reshape((batch, sub_t, stride))
-        valid_sub = (jnp.arange(sub_t)[None, :] * stride) < feat_lengths[:, None]
+        padded_mask = jnp.pad(
+            raw_mask, ((0, 0), (stride - 1, 0)), constant_values=False
+        )
+        block_mask = padded_mask[:, : sub_t * stride].reshape(
+            (batch, sub_t, stride)
+        )
+        valid_sub = (jnp.arange(sub_t)[None, :] * stride) < feat_lengths[
+            :, None
+        ]
     else:
-        block_mask = raw_mask[:, : sub_t * stride].reshape((batch, sub_t, stride))
-        valid_sub = (jnp.arange(sub_t)[None, :] * stride + stride) <= feat_lengths[:, None]
+        block_mask = raw_mask[:, : sub_t * stride].reshape(
+            (batch, sub_t, stride)
+        )
+        valid_sub = (
+            jnp.arange(sub_t)[None, :] * stride + stride
+        ) <= feat_lengths[:, None]
     masked_sub = jnp.all(block_mask, axis=-1) & valid_sub
     return masked_feats, masked_sub
 
@@ -166,10 +193,10 @@ def apply_bestrq_mask(
 class BestRQModel(nn.Module):
     """Encoder + lightweight multi-codebook classification head for BEST-RQ pretraining."""
 
-    encoder: EncoderProtocol
+    encoder: Encoder
     num_codebooks: int = 1
     codebook_size: int = 8192
-    dtype: Any = jnp.float32
+    dtype: DTypeLike = jnp.float32
 
     @nn.compact
     @jaxtyped(typechecker=typechecked)
@@ -178,8 +205,12 @@ class BestRQModel(nn.Module):
         feats: Float[Array, "batch time feat"],
         feat_lengths: Int[Array, "batch"],
         deterministic: bool = True,
-    ) -> tuple[Float[Array, "batch codebooks sub_time cb_size"], Int[Array, "batch"]]:
-        enc_out, enc_lengths = self.encoder(feats, feat_lengths, deterministic=deterministic)
+    ) -> tuple[
+        Float[Array, "batch codebooks sub_time cb_size"], Int[Array, "batch"]
+    ]:
+        enc_out, enc_lengths = self.encoder(
+            feats, feat_lengths, deterministic=deterministic
+        )
         batch, sub_t, _ = enc_out.shape
         logits = nn.Dense(
             self.num_codebooks * self.codebook_size,
@@ -187,7 +218,9 @@ class BestRQModel(nn.Module):
             param_dtype=jnp.float32,
             name="codebook_head",
         )(enc_out)
-        logits = logits.reshape((batch, sub_t, self.num_codebooks, self.codebook_size))
+        logits = logits.reshape(
+            (batch, sub_t, self.num_codebooks, self.codebook_size)
+        )
         return jnp.swapaxes(logits, 1, 2), enc_lengths
 
 
@@ -200,7 +233,9 @@ def bestrq_loss(
     """Compute masked cross-entropy loss, masked accuracy, and masked frame fraction."""
     logits_f32 = logits.astype(jnp.float32)
     log_probs = jax.nn.log_softmax(logits_f32, axis=-1)
-    target_lp = jnp.take_along_axis(log_probs, targets[..., None], axis=-1)[..., 0]  # (B, C, T)
+    target_lp = jnp.take_along_axis(log_probs, targets[..., None], axis=-1)[
+        ..., 0
+    ]  # (B, C, T)
     nll = -target_lp
 
     mask_f = masked_sub[:, None, :].astype(jnp.float32)  # (B, 1, T)

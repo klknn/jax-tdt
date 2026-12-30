@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
+from jaxtyping import Array, PyTree
 import optax
 
-from jaxtyping import Array, PyTree
-
-_MUON_EXCLUDED_KEYS = frozenset({"token_embed", "token_head", "duration_head", "codebook_head"})
+_MUON_EXCLUDED_KEYS = frozenset(
+    {"token_embed", "token_head", "duration_head", "codebook_head"}
+)
 _WD_EXCLUDED_KEYS = frozenset({"token_embed"})
 
 
@@ -69,12 +71,16 @@ def make_weight_decay_mask(params: PyTree) -> PyTree:
 def make_muon_dimension_numbers(params: PyTree) -> PyTree:
     """Route hidden 2D (and scanned 3D) linear kernels to Muon; embeddings/heads/1D/convs to AdamW."""
 
-    def _dim_leaf(path: tuple[Any, ...], x: Array) -> optax.contrib.MuonDimensionNumbers | None:
+    def _dim_leaf(
+        path: tuple[Any, ...], x: Array
+    ) -> optax.contrib.MuonDimensionNumbers | None:
         keys = _path_keys(path)
         if any(k in _MUON_EXCLUDED_KEYS for k in keys):
             return None
         if x.ndim == 2:
-            return optax.contrib.MuonDimensionNumbers(reduction_axis=(0,), output_axis=(1,))
+            return optax.contrib.MuonDimensionNumbers(
+                reduction_axis=(0,), output_axis=(1,)
+            )
         if (
             x.ndim == 3
             and "blocks" in keys
@@ -82,7 +88,9 @@ def make_muon_dimension_numbers(params: PyTree) -> PyTree:
             and x.shape[1] > 1
             and x.shape[2] > 1
         ):
-            return optax.contrib.MuonDimensionNumbers(reduction_axis=(1,), output_axis=(2,))
+            return optax.contrib.MuonDimensionNumbers(
+                reduction_axis=(1,), output_axis=(2,)
+            )
         return None
 
     return jax.tree_util.tree_map_with_path(_dim_leaf, params)
@@ -92,7 +100,7 @@ def resolve_schedule_steps(
     config: OptimConfig,
     total_updates: int,
 ) -> tuple[int, int]:
-    """Resolve concrete ``(warmup_steps, decay_steps)`` from step overrides or ratios."""
+    """Resolve concrete `(warmup_steps, decay_steps)` from step overrides or ratios."""
     total = max(1, int(total_updates))
     warmup = (
         max(1, int(config.warmup_steps))
@@ -107,8 +115,10 @@ def resolve_schedule_steps(
     return warmup, decay
 
 
-def build_lr_schedule(config: OptimConfig, total_updates: int) -> optax.Schedule:
-    """Build a step-based learning rate schedule (``cosine``, ``wsd``, or ``inv_sqrt``)."""
+def build_lr_schedule(
+    config: OptimConfig, total_updates: int
+) -> optax.Schedule:
+    """Build a step-based learning rate schedule (`cosine`, `wsd`, or `inv_sqrt`)."""
     total = max(1, int(total_updates))
     warmup, decay = resolve_schedule_steps(config, total)
 
@@ -138,7 +148,9 @@ def build_lr_schedule(config: OptimConfig, total_updates: int) -> optax.Schedule
             )
         elif config.wsd_decay == "linear":
             decay_fn = optax.linear_schedule(
-                init_value=config.lr, end_value=config.end_lr, transition_steps=decay_eff
+                init_value=config.lr,
+                end_value=config.end_lr,
+                transition_steps=decay_eff,
             )
         elif config.wsd_decay == "sqrt":
             lr_f = float(config.lr)
@@ -146,10 +158,12 @@ def build_lr_schedule(config: OptimConfig, total_updates: int) -> optax.Schedule
             dec_f = float(decay_eff)
 
             def _sqrt_cooldown(count: Any) -> Array:
-                frac = jnp.clip(jnp.asarray(count, dtype=jnp.float32) / dec_f, 0.0, 1.0)
-                return jnp.asarray(end_f, dtype=jnp.float32) + (lr_f - end_f) * (
-                    1.0 - jnp.sqrt(frac)
+                frac = jnp.clip(
+                    jnp.asarray(count, dtype=jnp.float32) / dec_f, 0.0, 1.0
                 )
+                return jnp.asarray(end_f, dtype=jnp.float32) + (
+                    lr_f - end_f
+                ) * (1.0 - jnp.sqrt(frac))
 
             decay_fn = _sqrt_cooldown
         else:
@@ -170,7 +184,9 @@ def build_lr_schedule(config: OptimConfig, total_updates: int) -> optax.Schedule
         def _inv_sqrt(count: Any) -> Array:
             step = jnp.asarray(count, dtype=jnp.float32)
             warm_lr = init_f + (lr_f - init_f) * jnp.clip(step / wu_f, 0.0, 1.0)
-            dec_lr = jnp.maximum(end_f, lr_f * jnp.sqrt(wu_f / jnp.maximum(step, wu_f)))
+            dec_lr = jnp.maximum(
+                end_f, lr_f * jnp.sqrt(wu_f / jnp.maximum(step, wu_f))
+            )
             return jnp.where(step < wu_f, warm_lr, dec_lr)
 
         return _inv_sqrt
@@ -214,14 +230,20 @@ def build_optimizer(
         if config.momentum > 0.0:
             chain_steps.append(optax.ema(decay=config.momentum, debias=True))
         if config.weight_decay > 0.0:
-            chain_steps.append(optax.add_decayed_weights(config.weight_decay, mask=wd_mask))
+            chain_steps.append(
+                optax.add_decayed_weights(config.weight_decay, mask=wd_mask)
+            )
         chain_steps.append(optax.scale_by_learning_rate(schedule))
         base_opt = optax.chain(*chain_steps)
     elif config.optimizer == "muon":
         adam_sched: optax.Schedule = (
             schedule
             if config.adam_lr_ratio == 1.0
-            else (lambda count: jnp.asarray(schedule(count)) * float(config.adam_lr_ratio))
+            else (
+                lambda count: (
+                    jnp.asarray(schedule(count)) * float(config.adam_lr_ratio)
+                )
+            )
         )
         base_opt = optax.contrib.muon(
             learning_rate=schedule,
@@ -263,5 +285,7 @@ def build_optimizer(
         )
 
     if config.grad_clip > 0.0:
-        return optax.chain(optax.clip_by_global_norm(config.grad_clip), base_opt), schedule
+        return optax.chain(
+            optax.clip_by_global_norm(config.grad_clip), base_opt
+        ), schedule
     return base_opt, schedule

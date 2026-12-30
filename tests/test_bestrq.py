@@ -15,7 +15,7 @@ from jax_tdt.bestrq import (
     apply_bestrq_mask,
     bestrq_loss,
 )
-from jax_tdt.encoder import ConformerEncoder
+from jax_tdt.encoder import build_conformer_encoder
 
 
 def test_random_projection_quantizer_shapes_and_norm() -> None:
@@ -31,7 +31,9 @@ def test_random_projection_quantizer_shapes_and_norm() -> None:
     norms = np.asarray(jnp.linalg.norm(rpq.codebook, axis=-1))
     np.testing.assert_allclose(norms, 1.0, rtol=1e-5, atol=1e-5)
 
-    feats = jax.random.normal(jax.random.PRNGKey(1), (2, 64, 80), dtype=jnp.float32)
+    feats = jax.random.normal(
+        jax.random.PRNGKey(1), (2, 64, 80), dtype=jnp.float32
+    )
     codes = rpq.quantize(feats, stride=8)
     assert codes.shape == (2, 4, 8)
     assert codes.dtype == jnp.int32
@@ -65,7 +67,7 @@ def test_apply_bestrq_mask_respects_padding_and_span() -> None:
 
 @pytest.mark.parametrize("causal", [True, False])
 def test_bestrq_model_forward_and_jit_grad(causal: bool) -> None:
-    enc = ConformerEncoder(
+    enc = build_conformer_encoder(
         d_model=32,
         num_heads=4,
         num_layers=2,
@@ -77,7 +79,9 @@ def test_bestrq_model_forward_and_jit_grad(causal: bool) -> None:
         left_context=8 if causal else None,
         dtype=jnp.bfloat16,
     )
-    model = BestRQModel(encoder=enc, num_codebooks=2, codebook_size=32, dtype=jnp.bfloat16)
+    model = BestRQModel(
+        encoder=enc, num_codebooks=2, codebook_size=32, dtype=jnp.bfloat16
+    )
     rpq = RandomProjectionQuantizer.create(
         jax.random.PRNGKey(0),
         input_dim=8 * 16,
@@ -86,10 +90,16 @@ def test_bestrq_model_forward_and_jit_grad(causal: bool) -> None:
         num_codebooks=2,
     )
 
-    feats = jax.random.normal(jax.random.PRNGKey(2), (2, 128, 16), dtype=jnp.float32)
+    feats = jax.random.normal(
+        jax.random.PRNGKey(2), (2, 128, 16), dtype=jnp.float32
+    )
     lens = jnp.array([128, 96], dtype=jnp.int32)
-    params = model.init(jax.random.PRNGKey(3), feats, lens, deterministic=True)["params"]
-    assert all(p.dtype == jnp.float32 for p in jax.tree_util.tree_leaves(params))
+    params = model.init(jax.random.PRNGKey(3), feats, lens, deterministic=True)[
+        "params"
+    ]
+    assert all(
+        p.dtype == jnp.float32 for p in jax.tree_util.tree_leaves(params)
+    )
 
     @jax.jit
     def loss_fn(p: dict) -> jax.Array:
@@ -118,4 +128,6 @@ def test_bestrq_model_forward_and_jit_grad(causal: bool) -> None:
 
     val, grads = jax.value_and_grad(loss_fn)(params)
     assert jnp.isfinite(val)
-    assert all(bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads))
+    assert all(
+        bool(jnp.all(jnp.isfinite(g))) for g in jax.tree_util.tree_leaves(grads)
+    )

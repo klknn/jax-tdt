@@ -7,6 +7,7 @@ from typing import cast
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
+from jaxtyping import PyTree
 import numpy as np
 import pytest
 
@@ -21,7 +22,6 @@ from jax_tdt.decoding import (
 )
 from jax_tdt.loss import tdt_loss
 from jax_tdt.model import TDTConfig, build_tdt_model
-from jaxtyping import PyTree
 
 
 @pytest.mark.parametrize("hat", [False, True])
@@ -43,11 +43,15 @@ def test_beam_search_matches_exact_tdt_marginal_probability(hat: bool) -> None:
     )
     model = build_tdt_model(cfg)
     rng = jax.random.PRNGKey(7)
-    feats = jax.random.normal(rng, (1, 12, 16), dtype=jnp.float32)  # subsampled T = 3
+    feats = jax.random.normal(
+        rng, (1, 12, 16), dtype=jnp.float32
+    )  # subsampled T = 3
     feat_lens = jnp.array([12], dtype=jnp.int32)
     dummy_targets = jnp.array([[1, 2]], dtype=jnp.int32)
 
-    params = model.init(rng, feats, feat_lens, dummy_targets, deterministic=True)["params"]
+    params = model.init(
+        rng, feats, feat_lens, dummy_targets, deterministic=True
+    )["params"]
     enc_out, enc_lens = cast(
         tuple[jax.Array, jax.Array],
         cast(nn.Module, model.encoder).apply(
@@ -131,7 +135,8 @@ def test_greedy_decode_frame_skipping_and_d0_guard() -> None:
             jnp.tile(jnp.array([-10.0, -10.0, 10.0, -10.0]), (b, 1)), axis=-1
         )
         dur_lp = jax.nn.log_softmax(
-            jnp.tile(jnp.array([-10.0, -10.0, 10.0, -10.0, -10.0]), (b, 1)), axis=-1
+            jnp.tile(jnp.array([-10.0, -10.0, 10.0, -10.0, -10.0]), (b, 1)),
+            axis=-1,
         )
         return tok_lp, dur_lp
 
@@ -155,7 +160,8 @@ def test_greedy_decode_frame_skipping_and_d0_guard() -> None:
             jnp.tile(jnp.array([-10.0, 10.0, -10.0]), (b, 1)), axis=-1
         )
         dur_lp = jax.nn.log_softmax(
-            jnp.tile(jnp.array([10.0, -10.0, -10.0, -10.0, -10.0]), (b, 1)), axis=-1
+            jnp.tile(jnp.array([10.0, -10.0, -10.0, -10.0, -10.0]), (b, 1)),
+            axis=-1,
         )
         return tok_lp, dur_lp
 
@@ -217,7 +223,9 @@ def test_beam_search_prefix_merging_beats_single_path() -> None:
     "predictor_type", ["stateless", "v2_embed", "lstm", "local_transformer"]
 )
 @pytest.mark.parametrize("hat", [False, True])
-def test_jit_greedy_and_beam_match_python_reference(predictor_type: str, hat: bool) -> None:
+def test_jit_greedy_and_beam_match_python_reference(
+    predictor_type: str, hat: bool
+) -> None:
     """On-device while_loop greedy and lax.scan beam decoders match Python references across predictors."""
     cfg = TDTConfig(
         vocab_size=6,
@@ -251,7 +259,9 @@ def test_jit_greedy_and_beam_match_python_reference(predictor_type: str, hat: bo
     feat_lens = jnp.array([16, 12, 0], dtype=jnp.int32)
     dummy_targets = jnp.array([[1, 2], [3, 4], [1, 0]], dtype=jnp.int32)
 
-    params = model.init(rng, feats, feat_lens, dummy_targets, deterministic=True)["params"]
+    params = model.init(
+        rng, feats, feat_lens, dummy_targets, deterministic=True
+    )["params"]
     enc_out, enc_lens = cast(
         tuple[jax.Array, jax.Array],
         cast(nn.Module, model.encoder).apply(
@@ -262,7 +272,9 @@ def test_jit_greedy_and_beam_match_python_reference(predictor_type: str, hat: bo
     enc_lens = enc_lens.at[2].set(0)
 
     decode_fns = make_decode_fns(model, params)
-    jit_greedy = make_jit_greedy_decoder(model, params, max_symbols_per_step=5, max_output_len=64)
+    jit_greedy = make_jit_greedy_decoder(
+        model, params, max_symbols_per_step=5, max_output_len=64
+    )
     jit_beam = make_jit_beam_decoder(
         model,
         params,
@@ -285,10 +297,14 @@ def test_jit_greedy_and_beam_match_python_reference(predictor_type: str, hat: bo
             blank_id=model.blank_id,
             max_symbols_per_step=5,
         )
-        got_g_tokens = tuple(int(x) for x in np.asarray(g_out.tokens[i, : int(g_out.lengths[i])]))
+        got_g_tokens = tuple(
+            int(x) for x in np.asarray(g_out.tokens[i, : int(g_out.lengths[i])])
+        )
         assert got_g_tokens == ref_g.tokens
         assert int(g_out.num_steps[i]) == ref_g.num_steps
-        np.testing.assert_allclose(float(g_out.scores[i]), ref_g.score, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(
+            float(g_out.scores[i]), ref_g.score, rtol=1e-4, atol=1e-4
+        )
         for k, d in enumerate(model.durations):
             assert int(g_out.dur_counts[i, k]) == ref_g.duration_counts[d]
 
@@ -303,10 +319,13 @@ def test_jit_greedy_and_beam_match_python_reference(predictor_type: str, hat: bo
             top_k_tokens=cfg.vocab_size,
         )
         got_b_tokens = tuple(
-            int(x) for x in np.asarray(b_out.tokens[i, 0, : int(b_out.lengths[i, 0])])
+            int(x)
+            for x in np.asarray(b_out.tokens[i, 0, : int(b_out.lengths[i, 0])])
         )
         assert got_b_tokens == ref_b[0].tokens
-        np.testing.assert_allclose(float(b_out.scores[i, 0]), ref_b[0].score, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(
+            float(b_out.scores[i, 0]), ref_b[0].score, rtol=1e-4, atol=1e-4
+        )
 
 
 def test_decode_dataset_greedy_and_beam() -> None:
@@ -332,7 +351,11 @@ def test_decode_dataset_greedy_and_beam() -> None:
     model = build_tdt_model(cfg)
     rng = jax.random.PRNGKey(29)
     feats_list = [
-        np.asarray(jax.random.normal(jax.random.PRNGKey(i), (16 + 4 * i, 16), dtype=jnp.float32))
+        np.asarray(
+            jax.random.normal(
+                jax.random.PRNGKey(i), (16 + 4 * i, 16), dtype=jnp.float32
+            )
+        )
         for i in range(4)
     ]
     params = model.init(
@@ -343,7 +366,9 @@ def test_decode_dataset_greedy_and_beam() -> None:
         deterministic=True,
     )["params"]
 
-    g_preds, g_stats = decode_dataset(model, params, feats_list, mode="greedy", encode_batch_size=2)
+    g_preds, g_stats = decode_dataset(
+        model, params, feats_list, mode="greedy", encode_batch_size=2
+    )
     b_preds, b_stats = decode_dataset(
         model,
         params,

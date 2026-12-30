@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
 
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
-
-from jax_tdt.rope import apply_rope
+from jax.typing import DTypeLike
 from jaxtyping import Array, Bool, Float, Int, jaxtyped
 from typeguard import typechecked
+
+from jax_tdt.rope import apply_rope
 
 _ACTIVATIONS: dict[str, Callable[[Array], Array]] = {
     "gelu": nn.gelu,
@@ -27,7 +27,9 @@ def subsampled_lengths(
 ) -> Int[Array, "batch"]:
     """Compute output frame lengths after 4x (2x stride-2) or 8x (3x stride-2) Conv2D."""
     if subsampling_factor not in (4, 8):
-        raise ValueError(f"subsampling_factor must be 4 or 8, got {subsampling_factor}")
+        raise ValueError(
+            f"subsampling_factor must be 4 or 8, got {subsampling_factor}"
+        )
     return (lengths + subsampling_factor - 1) // subsampling_factor
 
 
@@ -59,7 +61,7 @@ def build_attention_mask(
 
 
 def mask_padded(x: Array, padding_mask: Bool[Array, "batch time"]) -> Array:
-    """Zero out padded time steps while preserving ``x.dtype``."""
+    """Zero out padded time steps while preserving `x.dtype`."""
     return jnp.where(padding_mask[:, :, None], x, jnp.zeros((), dtype=x.dtype))
 
 
@@ -71,7 +73,7 @@ class Conv2dSubsampling(nn.Module):
     dropout_rate: float = 0.1
     causal: bool = False
     subsampling_factor: int = 4
-    dtype: Any = jnp.float32
+    dtype: DTypeLike = jnp.float32
 
     @nn.compact
     @jaxtyped(typechecker=typechecked)
@@ -82,7 +84,9 @@ class Conv2dSubsampling(nn.Module):
         deterministic: bool = True,
     ) -> tuple[Float[Array, "batch sub_time d_model"], Int[Array, "batch"]]:
         if self.subsampling_factor not in (4, 8):
-            raise ValueError(f"subsampling_factor must be 4 or 8, got {self.subsampling_factor}")
+            raise ValueError(
+                f"subsampling_factor must be 4 or 8, got {self.subsampling_factor}"
+            )
         num_convs = 3 if self.subsampling_factor == 8 else 2
         padding: str | tuple[tuple[int, int], tuple[int, int]] = (
             ((2, 0), (1, 1)) if self.causal else "SAME"
@@ -103,10 +107,19 @@ class Conv2dSubsampling(nn.Module):
 
         batch, sub_t, sub_f, channels = x.shape
         x = x.reshape((batch, sub_t, sub_f * channels))
-        x = nn.Dense(self.d_model, dtype=self.dtype, param_dtype=jnp.float32, name="out_proj")(x)
-        x = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="out_norm")(x)
+        x = nn.Dense(
+            self.d_model,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="out_proj",
+        )(x)
+        x = nn.LayerNorm(
+            dtype=self.dtype, param_dtype=jnp.float32, name="out_norm"
+        )(x)
         x = nn.Dropout(rate=self.dropout_rate)(x, deterministic=deterministic)
-        return x, subsampled_lengths(lengths, subsampling_factor=self.subsampling_factor)
+        return x, subsampled_lengths(
+            lengths, subsampling_factor=self.subsampling_factor
+        )
 
 
 class FeedForward(nn.Module):
@@ -116,16 +129,32 @@ class FeedForward(nn.Module):
     d_ff: int
     activation: str = "gelu"
     dropout_rate: float = 0.1
-    dtype: Any = jnp.float32
+    dtype: DTypeLike = jnp.float32
 
     @nn.compact
     def __call__(self, x: Array, deterministic: bool = True) -> Array:
         act = _ACTIVATIONS[self.activation]
-        h = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="norm")(x)
-        h = act(nn.Dense(self.d_ff, dtype=self.dtype, param_dtype=jnp.float32, name="in_proj")(h))
+        h = nn.LayerNorm(
+            dtype=self.dtype, param_dtype=jnp.float32, name="norm"
+        )(x)
+        h = act(
+            nn.Dense(
+                self.d_ff,
+                dtype=self.dtype,
+                param_dtype=jnp.float32,
+                name="in_proj",
+            )(h)
+        )
         h = nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
-        h = nn.Dense(self.d_model, dtype=self.dtype, param_dtype=jnp.float32, name="out_proj")(h)
-        return nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
+        h = nn.Dense(
+            self.d_model,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="out_proj",
+        )(h)
+        return nn.Dropout(rate=self.dropout_rate)(
+            h, deterministic=deterministic
+        )
 
 
 class MultiHeadSelfAttention(nn.Module):
@@ -138,7 +167,7 @@ class MultiHeadSelfAttention(nn.Module):
     left_context: int | None = None
     right_context: int | None = None
     use_rope: bool = True
-    dtype: Any = jnp.float32
+    dtype: DTypeLike = jnp.float32
 
     @nn.compact
     @jaxtyped(typechecker=typechecked)
@@ -155,7 +184,9 @@ class MultiHeadSelfAttention(nn.Module):
         batch, seq_len, _ = x.shape
         head_dim = self.d_model // self.num_heads
 
-        h = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="norm")(x)
+        h = nn.LayerNorm(
+            dtype=self.dtype, param_dtype=jnp.float32, name="norm"
+        )(x)
         qkv = nn.Dense(
             3 * self.d_model,
             use_bias=False,
@@ -163,14 +194,23 @@ class MultiHeadSelfAttention(nn.Module):
             param_dtype=jnp.float32,
             name="qkv_proj",
         )(h)
-        q, k, v = jnp.split(qkv.reshape((batch, seq_len, 3, self.num_heads, head_dim)), 3, axis=2)
+        q, k, v = jnp.split(
+            qkv.reshape((batch, seq_len, 3, self.num_heads, head_dim)),
+            3,
+            axis=2,
+        )
         q, k, v = q[:, :, 0], k[:, :, 0], v[:, :, 0]
 
         if self.use_rope:
             q, k = apply_rope(q), apply_rope(k)
 
         scale = jnp.asarray(head_dim**-0.5, dtype=jnp.float32)
-        scores = jnp.einsum("bthd,bshd->bhts", q, k, preferred_element_type=jnp.float32) * scale
+        scores = (
+            jnp.einsum(
+                "bthd,bshd->bhts", q, k, preferred_element_type=jnp.float32
+            )
+            * scale
+        )
         mask = build_attention_mask(
             padding_mask,
             causal=self.causal,
@@ -179,11 +219,21 @@ class MultiHeadSelfAttention(nn.Module):
         )
         scores = jnp.where(mask, scores, jnp.asarray(-1e9, dtype=jnp.float32))
         weights = nn.Dropout(rate=self.dropout_rate)(
-            jax.nn.softmax(scores, axis=-1).astype(self.dtype), deterministic=deterministic
+            jax.nn.softmax(scores, axis=-1).astype(self.dtype),
+            deterministic=deterministic,
         )
-        ctx = jnp.einsum("bhts,bshd->bthd", weights, v).reshape((batch, seq_len, self.d_model))
-        out = nn.Dense(self.d_model, dtype=self.dtype, param_dtype=jnp.float32, name="out_proj")(ctx)
-        return nn.Dropout(rate=self.dropout_rate)(out, deterministic=deterministic)
+        ctx = jnp.einsum("bhts,bshd->bthd", weights, v).reshape(
+            (batch, seq_len, self.d_model)
+        )
+        out = nn.Dense(
+            self.d_model,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="out_proj",
+        )(ctx)
+        return nn.Dropout(rate=self.dropout_rate)(
+            out, deterministic=deterministic
+        )
 
 
 class ConformerConvModule(nn.Module):
@@ -193,7 +243,7 @@ class ConformerConvModule(nn.Module):
     kernel_size: int = 15
     dropout_rate: float = 0.1
     causal: bool = False
-    dtype: Any = jnp.float32
+    dtype: DTypeLike = jnp.float32
 
     @nn.compact
     @jaxtyped(typechecker=typechecked)
@@ -207,15 +257,24 @@ class ConformerConvModule(nn.Module):
             raise ValueError(
                 f"Non-causal ConformerConvModule requires odd kernel_size, got {self.kernel_size}"
             )
-        h = nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="norm")(x)
+        h = nn.LayerNorm(
+            dtype=self.dtype, param_dtype=jnp.float32, name="norm"
+        )(x)
         a, b = jnp.split(
-            nn.Dense(2 * self.d_model, dtype=self.dtype, param_dtype=jnp.float32, name="pw_conv1")(h),
+            nn.Dense(
+                2 * self.d_model,
+                dtype=self.dtype,
+                param_dtype=jnp.float32,
+                name="pw_conv1",
+            )(h),
             2,
             axis=-1,
         )
         h = mask_padded(a * jax.nn.sigmoid(b), padding_mask)
 
-        padding: str | tuple[tuple[int, int]] = ((self.kernel_size - 1, 0),) if self.causal else "SAME"
+        padding: str | tuple[tuple[int, int]] = (
+            ((self.kernel_size - 1, 0),) if self.causal else "SAME"
+        )
         h = nn.Conv(
             features=self.d_model,
             kernel_size=(self.kernel_size,),
@@ -225,6 +284,17 @@ class ConformerConvModule(nn.Module):
             param_dtype=jnp.float32,
             name="dw_conv",
         )(h)
-        h = nn.silu(nn.LayerNorm(dtype=self.dtype, param_dtype=jnp.float32, name="conv_norm")(h))
-        h = nn.Dense(self.d_model, dtype=self.dtype, param_dtype=jnp.float32, name="pw_conv2")(h)
-        return nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
+        h = nn.silu(
+            nn.LayerNorm(
+                dtype=self.dtype, param_dtype=jnp.float32, name="conv_norm"
+            )(h)
+        )
+        h = nn.Dense(
+            self.d_model,
+            dtype=self.dtype,
+            param_dtype=jnp.float32,
+            name="pw_conv2",
+        )(h)
+        return nn.Dropout(rate=self.dropout_rate)(
+            h, deterministic=deterministic
+        )

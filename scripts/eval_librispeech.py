@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import time
 from pathlib import Path
+import time
 from typing import Any
 
 import numpy as np
@@ -119,7 +119,8 @@ def evaluate_split(
         g_rtf = g_sec / max(total_audio_sec, 1e-6)
         fps = gstats.get("frames_per_step", 0.0)
         dur_dist = {
-            str(d): float(gstats.get(f"dur_{d}_frac", 0.0)) for d in ckpt.model.durations
+            str(d): float(gstats.get(f"dur_{d}_frac", 0.0))
+            for d in ckpt.model.durations
         }
 
         print(
@@ -130,7 +131,8 @@ def evaluate_split(
             flush=True,
         )
         dur_str = ", ".join(
-            f"d={d}: {dur_dist[str(d)] * 100:.1f}%" for d in ckpt.model.durations
+            f"d={d}: {dur_dist[str(d)] * 100:.1f}%"
+            for d in ckpt.model.durations
         )
         print(f"  Duration distribution (greedy): {dur_str}", flush=True)
 
@@ -229,7 +231,7 @@ def _write_hypotheses(
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        for uid, ref, hyp in zip(utt_ids, refs, hyps):
+        for uid, ref, hyp in zip(utt_ids, refs, hyps, strict=True):
             f.write(json.dumps({"utt_id": uid, "ref": ref, "hyp": hyp}) + "\n")
 
 
@@ -309,7 +311,9 @@ def main() -> None:
     }
 
     tb_logger = TensorBoardLogger(args.tb_log_dir)
-    eval_step = int(ckpt.metadata.get("global_update", ckpt.metadata.get("epoch", 0)))
+    eval_step = int(
+        ckpt.metadata.get("global_update", ckpt.metadata.get("epoch", 0))
+    )
 
     for split in args.splits:
         res = evaluate_split(

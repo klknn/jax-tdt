@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import flax.linen as nn
 import jax.numpy as jnp
-
+from jax.typing import DTypeLike
 from jaxtyping import Array, Float, jaxtyped
 from typeguard import typechecked
 
@@ -18,11 +16,16 @@ class TDTJoiner(nn.Module):
     num_durations: int
     joint_dim: int = 256
     dropout_rate: float = 0.1
-    dtype: Any = jnp.float32
+    dtype: DTypeLike = jnp.float32
 
     def setup(self) -> None:
         def dense(feat: int, name: str) -> nn.Dense:
-            return nn.Dense(features=feat, dtype=self.dtype, param_dtype=jnp.float32, name=name)
+            return nn.Dense(
+                features=feat,
+                dtype=self.dtype,
+                param_dtype=jnp.float32,
+                name=name,
+            )
 
         self.enc_proj = dense(self.joint_dim, "enc_proj")
         self.pred_proj = dense(self.joint_dim, "pred_proj")
@@ -41,7 +44,10 @@ class TDTJoiner(nn.Module):
         Float[Array, "batch time target_plus_1 num_durations"],
     ]:
         """Compute full lattice token and duration logits for training."""
-        joint_h = nn.tanh(self.enc_proj(enc_out)[:, :, None, :] + self.pred_proj(pred_out)[:, None, :, :])
+        joint_h = nn.tanh(
+            self.enc_proj(enc_out)[:, :, None, :]
+            + self.pred_proj(pred_out)[:, None, :, :]
+        )
         joint_h = self.dropout(joint_h, deterministic=deterministic)
         return self.token_head(joint_h), self.duration_head(joint_h)
 

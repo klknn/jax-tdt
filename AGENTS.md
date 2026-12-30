@@ -8,27 +8,29 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
 
 - **No `beartype`**: Use `jaxtyping` + `typeguard==2.13.3` via direct imports (`from jaxtyping import ...`, `from typeguard import typechecked`, `@jaxtyped(typechecker=typechecked)`). Do **not** introduce `beartype` or a wrapper `types.py` module.
 - **No `__all__` or banner comments**: Do **not** use `__all__` in modules (prefix non-public helpers/classes with `_`), and do **not** add dashed `# ---` section separator comments.
+- **Google Python Style & clean naming**: Follow Google Python Style enforced via `ruff` (`line-length = 80`, `snake_case` functions including `build_*` factories, `DTypeLike` instead of `Any`, plain Google-style docstrings without Sphinx RST markup, minimal `src/jax_tdt/__init__.py`). Name `Protocol` interfaces directly (`Encoder`, `PredictionNetwork`, `Joiner`, `Tokenizer`, `FeatureExtractor`, `WaveformAugment`, `FeatureAugment`, `DataLoader`) without a `*Protocol` suffix.
 - **Protocol-based loose coupling**: Keep encoder, prediction network, joiner, tokenizer, feature extractor, waveform/feature augmentations, and dataloaders decoupled via `@runtime_checkable` `Protocol`s in `src/jax_tdt/protocols.py`.
 - **Dataloading**: Use `grain.python` (`pygrain`) for dataloaders (`GrainDataLoader` for AN4, `GrainLibriSpeechDataLoader` for lazy LibriSpeech loading).
-- **Type & test checks**: Always keep `pyright` at `0 errors, 0 warnings` and `pytest` passing before committing.
+- **Lint, type & test checks**: Always keep `ruff check`, `ruff format --check`, `pyright` (`0 errors, 0 warnings`), and `pytest` passing before committing.
 
 ---
 
 ## 2. Repository Map
 
-- `src/jax_tdt/protocols.py` — Structural `Protocol` definitions for all swappable components.
+- `src/jax_tdt/protocols.py` — Structural `Protocol` definitions (`Encoder`, `PredictionNetwork`, `Joiner`, `Tokenizer`, `FeatureExtractor`, `WaveformAugment`, `FeatureAugment`, `DataLoader`).
 - `src/jax_tdt/loss.py` — Exact Forward-Backward TDT loss (`jax.lax.scan` + $O(\log U)$ `associative_scan` for $d=0$ transitions, closed-form `custom_vjp`, $\sigma$ logit under-normalization, FastEmit $\lambda$, and optional Hybrid Autoregressive Transducer `hat=True` factorization via `hat_token_log_probs`).
 - `src/jax_tdt/rope.py` — `apply_rope` (`float32` Rotary Position Embeddings with optional explicit positions).
 - `src/jax_tdt/layers.py` — Reusable Pre-LN building blocks (`Conv2dSubsampling`, `FeedForward`, `MultiHeadSelfAttention`, `ConformerConvModule`) and `subsampled_lengths` / `build_attention_mask` / `mask_padded`.
-- `src/jax_tdt/encoder.py` — Pure-composition `SpeechEncoder(frontend, blocks)`, `ScannedBlockStack` (`nn.remat_scan` for constant compile time & $O(1)$ depth activation memory), `TransformerEncoderLayer`, `ConformerEncoderLayer`, and `TransformerEncoder` / `ConformerEncoder` builders (all supporting `bfloat16` compute with `float32` params/softmax/RoPE).
-- `src/jax_tdt/predictor.py` — Pure-composition `WindowedPredictionNetwork(pooler)` (`ConcatPooler` for `StatelessPredictionNetwork`, `MultiHeadPosPooler` for Google Botros et al. 2021 `V2EmbeddingPredictionNetwork`), `LSTMPredictionNetwork`, and `LocalTransformerPredictionNetwork` (causal local-window Transformer with fixed-size $O(L)$ KV cache).
+- `src/jax_tdt/encoder.py` — Pure-composition `SpeechEncoder(frontend, blocks)`, `ScannedBlockStack` (`nn.remat_scan` for constant compile time & $O(1)$ depth activation memory), `TransformerEncoderLayer`, `ConformerEncoderLayer`, and `build_transformer_encoder` / `build_conformer_encoder` builders (all supporting `bfloat16` compute with `float32` params/softmax/RoPE).
+- `src/jax_tdt/predictor.py` — Pure-composition `WindowedPredictionNetwork(pooler)` (`ConcatPooler` via `build_stateless_predictor`, `MultiHeadPosPooler` via `build_v2_embed_predictor` for Google Botros et al. 2021), `LSTMPredictionNetwork`, and `LocalTransformerPredictionNetwork` (causal local-window Transformer with fixed-size $O(L)$ KV cache).
 - `src/jax_tdt/joiner.py` — `TDTJoiner` (outputs separate token and duration logits).
 - `src/jax_tdt/model.py` — `TDTConfig`, minimal `TDTModel` container, `build_tdt_model`.
 - `src/jax_tdt/optim.py` — Portable step-based LR schedules (`cosine`, `wsd`, `inv_sqrt`) and optimizers (`adamw`, `rmspropw` [pure & LaPropW], `muon` with hidden-2D routing + `consistent_rms=0.2`, `ademamix`, `lion`) with 2D-only weight decay masking.
 - `src/jax_tdt/bestrq.py` — Lingvo/Praxis-style BEST-RQ self-supervised pretraining (`RandomProjectionQuantizer`, `apply_bestrq_mask`, `BestRQModel`, `bestrq_loss`, causal & bidirectional frame-stacking alignment).
+- `src/jax_tdt/train_utils.py` — Shared CLI training helpers (`count_parameters`, `configure_jax`, `update_ema`, `append_jsonl`, `load_librispeech_splits`).
 - `scripts/pretrain_bestrq.py` — Unlabeled 960h BEST-RQ pretraining CLI (`_NoOpTokenizer`, atomic `encoder.msgpack` checkpoints, TensorBoard logging).
 - `scripts/migrate_checkpoint.py` — CLI utility to migrate legacy flat-key `.msgpack` checkpoints to the pure-composition parameter layout.
-- `src/jax_tdt/decoding.py` — Protocol-agnostic `tdt_greedy_decode` / `tdt_beam_search`, plus PyTree-dataclass-based, `jaxtyping`-annotated on-device `vmap`-batched `make_jit_greedy_decoder` (`jax.lax.while_loop` → `GreedyOutput`) and `make_jit_beam_decoder` (`jax.lax.scan` + ring buffer + $O(C^2)$ 64-bit rolling-hash `logaddexp` prefix merging → `BeamOutput`) used by `decode_dataset`.
+- `src/jax_tdt/decoding/` — Modular decoding subpackage: `step.py` (`TDTDecodeFns`, `make_decode_fns`), `greedy.py` (`GreedyOutput`, `make_jit_greedy_decoder` via `jax.lax.while_loop`), `beam.py` (`BeamOutput`, `make_jit_beam_decoder` via `jax.lax.scan` + ring buffer + 64-bit rolling-hash prefix merging), `reference.py` (`tdt_greedy_decode`, `tdt_beam_search`), and `dataset.py` (`decode_dataset`).
 - `src/jax_tdt/features.py` — `LogMelFeatureExtractor` (80-dim Log-Mel + CMVN), `SpeedPerturbAugment`, `SpecAugment`.
 - `src/jax_tdt/tokenizer.py` — `SentencePieceTokenizer` (`blank=0`, shifts SPM piece IDs by `+1`).
 - `src/jax_tdt/data.py` — CMU AN4 dataset downloader, `CharTokenizer`, `GrainDataLoader`.
@@ -122,6 +124,9 @@ source .venv/bin/activate
 # Install with CUDA 12 GPU support + dev tools (omit cuda12 for CPU-only)
 pip install -U pip
 pip install -e ".[cuda12,dev]"
+
+# Lint & format check (Google Python Style via ruff)
+ruff check src scripts tests && ruff format --check src scripts tests
 
 # Static type check
 pyright

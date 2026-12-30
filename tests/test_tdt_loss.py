@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Tuple
-
 import jax
 import jax.numpy as jnp
+from jaxtyping import TypeCheckError
 import numpy as np
 import pytest
-from jaxtyping import TypeCheckError
 
 from jax_tdt.loss import (
     _prepare_sample_log_probs,
@@ -25,22 +23,34 @@ def _brute_force_tdt_nll(
     targets: np.ndarray,
     input_len: int,
     target_len: int,
-    durations: Tuple[int, ...],
+    durations: tuple[int, ...],
     blank_id: int = 0,
     sigma: float = 0.0,
     hat: bool = False,
 ) -> float:
     """Exact brute-force sum over all valid TDT paths from (0, 0) to (T, U)."""
     if hat:
-        tok_lp = np.asarray(
-            hat_token_log_probs(jnp.asarray(token_logits), blank_id=blank_id),
-            dtype=np.float64,
-        ) - sigma
+        tok_lp = (
+            np.asarray(
+                hat_token_log_probs(
+                    jnp.asarray(token_logits), blank_id=blank_id
+                ),
+                dtype=np.float64,
+            )
+            - sigma
+        )
     else:
-        tok_lp = np.asarray(jax.nn.log_softmax(token_logits, axis=-1), dtype=np.float64) - sigma
-    dur_lp = np.asarray(jax.nn.log_softmax(duration_logits, axis=-1), dtype=np.float64)
+        tok_lp = (
+            np.asarray(
+                jax.nn.log_softmax(token_logits, axis=-1), dtype=np.float64
+            )
+            - sigma
+        )
+    dur_lp = np.asarray(
+        jax.nn.log_softmax(duration_logits, axis=-1), dtype=np.float64
+    )
 
-    memo: dict[Tuple[int, int], float] = {}
+    memo: dict[tuple[int, int], float] = {}
 
     def dfs(t: int, u: int) -> float:
         if t == input_len and u == target_len:
@@ -57,13 +67,22 @@ def _brute_force_tdt_nll(
             if d > 0 and t + d <= input_len:
                 sub = dfs(t + d, u)
                 if np.isfinite(sub):
-                    total = float(np.logaddexp(total, tok_lp[t, u, blank_id] + dur_lp[t, u, k] + sub))
+                    total = float(
+                        np.logaddexp(
+                            total,
+                            tok_lp[t, u, blank_id] + dur_lp[t, u, k] + sub,
+                        )
+                    )
             # Non-blank transition: any d >= 0 when u < target_len
             if u < target_len and t + d <= input_len:
                 y_u = int(targets[u])
                 sub = dfs(t + d, u + 1)
                 if np.isfinite(sub):
-                    total = float(np.logaddexp(total, tok_lp[t, u, y_u] + dur_lp[t, u, k] + sub))
+                    total = float(
+                        np.logaddexp(
+                            total, tok_lp[t, u, y_u] + dur_lp[t, u, k] + sub
+                        )
+                    )
 
         memo[key] = total
         return total
@@ -71,13 +90,21 @@ def _brute_force_tdt_nll(
     return -dfs(0, 0)
 
 
-@pytest.mark.parametrize("durations", [(0, 1, 2), (0, 1, 2, 3), (0, 1, 2, 3, 4)])
+@pytest.mark.parametrize(
+    "durations", [(0, 1, 2), (0, 1, 2, 3), (0, 1, 2, 3, 4)]
+)
 @pytest.mark.parametrize("sigma", [0.0, 0.05])
-def test_tdt_loss_matches_brute_force(durations: Tuple[int, ...], sigma: float) -> None:
+def test_tdt_loss_matches_brute_force(
+    durations: tuple[int, ...], sigma: float
+) -> None:
     rng = np.random.default_rng(123 + len(durations) + int(sigma * 100))
     batch, t_max, u_max, vocab = 3, 5, 3, 6
-    tok_logits = rng.normal(size=(batch, t_max, u_max + 1, vocab)).astype(np.float32)
-    dur_logits = rng.normal(size=(batch, t_max, u_max + 1, len(durations))).astype(np.float32)
+    tok_logits = rng.normal(size=(batch, t_max, u_max + 1, vocab)).astype(
+        np.float32
+    )
+    dur_logits = rng.normal(
+        size=(batch, t_max, u_max + 1, len(durations))
+    ).astype(np.float32)
     targets = rng.integers(1, vocab, size=(batch, u_max), dtype=np.int32)
     input_lens = np.array([5, 3, 4], dtype=np.int32)
     target_lens = np.array([3, 2, 0], dtype=np.int32)
@@ -113,21 +140,42 @@ def test_forward_alpha_equals_backward_beta() -> None:
     rng = np.random.default_rng(7)
     t_max, u_max, vocab = 8, 4, 7
     durations = (0, 1, 2, 3, 4)
-    tok_logits = jnp.asarray(rng.normal(size=(t_max, u_max + 1, vocab)).astype(np.float32))
-    dur_logits = jnp.asarray(rng.normal(size=(t_max, u_max + 1, len(durations))).astype(np.float32))
+    tok_logits = jnp.asarray(
+        rng.normal(size=(t_max, u_max + 1, vocab)).astype(np.float32)
+    )
+    dur_logits = jnp.asarray(
+        rng.normal(size=(t_max, u_max + 1, len(durations))).astype(np.float32)
+    )
     targets = jnp.asarray(rng.integers(1, vocab, size=(u_max,), dtype=np.int32))
 
     for t_len, u_len in [(8, 4), (5, 2), (3, 0), (1, 3)]:
         _, log_p_dur, log_p_blank, log_p_emit, _, _ = _prepare_sample_log_probs(
-            tok_logits, dur_logits, targets, jnp.int32(u_len), blank_id=0, sigma=0.02
+            tok_logits,
+            dur_logits,
+            targets,
+            jnp.int32(u_len),
+            blank_id=0,
+            sigma=0.02,
         )
         _, log_z_fwd = _tdt_forward_single(
-            log_p_blank, log_p_emit, log_p_dur, jnp.int32(t_len), jnp.int32(u_len), durations
+            log_p_blank,
+            log_p_emit,
+            log_p_dur,
+            jnp.int32(t_len),
+            jnp.int32(u_len),
+            durations,
         )
         beta = _tdt_backward_single(
-            log_p_blank, log_p_emit, log_p_dur, jnp.int32(t_len), jnp.int32(u_len), durations
+            log_p_blank,
+            log_p_emit,
+            log_p_dur,
+            jnp.int32(t_len),
+            jnp.int32(u_len),
+            durations,
         )
-        np.testing.assert_allclose(float(log_z_fwd), float(beta[0, 0]), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(
+            float(log_z_fwd), float(beta[0, 0]), rtol=1e-5, atol=1e-5
+        )
 
 
 @pytest.mark.parametrize("sigma", [0.0, 0.05])
@@ -136,19 +184,37 @@ def test_tdt_custom_vjp_matches_finite_differences(sigma: float) -> None:
     batch, t_max, u_max, vocab = 2, 4, 2, 5
     durations = (0, 1, 2, 3)
 
-    tok_logits = jnp.asarray(rng.normal(scale=0.5, size=(batch, t_max, u_max + 1, vocab)), dtype=jnp.float32)
-    dur_logits = jnp.asarray(rng.normal(scale=0.5, size=(batch, t_max, u_max + 1, len(durations))), dtype=jnp.float32)
-    targets = jnp.asarray(rng.integers(1, vocab, size=(batch, u_max)), dtype=jnp.int32)
+    tok_logits = jnp.asarray(
+        rng.normal(scale=0.5, size=(batch, t_max, u_max + 1, vocab)),
+        dtype=jnp.float32,
+    )
+    dur_logits = jnp.asarray(
+        rng.normal(scale=0.5, size=(batch, t_max, u_max + 1, len(durations))),
+        dtype=jnp.float32,
+    )
+    targets = jnp.asarray(
+        rng.integers(1, vocab, size=(batch, u_max)), dtype=jnp.int32
+    )
     input_lens = jnp.asarray([4, 3], dtype=jnp.int32)
     target_lens = jnp.asarray([2, 1], dtype=jnp.int32)
 
     @jax.jit
     def loss_fn(tl: jax.Array, dl: jax.Array) -> jax.Array:
         return jnp.sum(
-            tdt_loss(tl, dl, targets, input_lens, target_lens, durations=durations, sigma=sigma)
+            tdt_loss(
+                tl,
+                dl,
+                targets,
+                input_lens,
+                target_lens,
+                durations=durations,
+                sigma=sigma,
+            )
         )
 
-    grad_tok, grad_dur = jax.grad(loss_fn, argnums=(0, 1))(tok_logits, dur_logits)
+    grad_tok, grad_dur = jax.grad(loss_fn, argnums=(0, 1))(
+        tok_logits, dur_logits
+    )
     assert jnp.all(jnp.isfinite(grad_tok))
     assert jnp.all(jnp.isfinite(grad_dur))
 
@@ -176,8 +242,12 @@ def test_tdt_custom_vjp_matches_finite_differences(sigma: float) -> None:
         l_minus = float(loss_fn(tok_logits, dur_logits - delta))
         num_grad_dur[idx] = (l_plus - l_minus) / (2 * eps)
 
-    np.testing.assert_allclose(np.asarray(grad_tok), num_grad_tok, rtol=2e-3, atol=2e-3)
-    np.testing.assert_allclose(np.asarray(grad_dur), num_grad_dur, rtol=2e-3, atol=2e-3)
+    np.testing.assert_allclose(
+        np.asarray(grad_tok), num_grad_tok, rtol=2e-3, atol=2e-3
+    )
+    np.testing.assert_allclose(
+        np.asarray(grad_dur), num_grad_dur, rtol=2e-3, atol=2e-3
+    )
 
 
 def test_tdt_fastemit_gradient_finite() -> None:
@@ -189,11 +259,15 @@ def test_tdt_fastemit_gradient_finite() -> None:
     tgt_lens = jnp.asarray([3, 2], dtype=jnp.int32)
 
     g0_tok, g0_dur = jax.grad(
-        lambda tl, dl: jnp.mean(tdt_loss(tl, dl, targets, in_lens, tgt_lens, fastemit_lambda=0.0)),
+        lambda tl, dl: jnp.mean(
+            tdt_loss(tl, dl, targets, in_lens, tgt_lens, fastemit_lambda=0.0)
+        ),
         argnums=(0, 1),
     )(tok_logits, dur_logits)
     g1_tok, g1_dur = jax.grad(
-        lambda tl, dl: jnp.mean(tdt_loss(tl, dl, targets, in_lens, tgt_lens, fastemit_lambda=0.01)),
+        lambda tl, dl: jnp.mean(
+            tdt_loss(tl, dl, targets, in_lens, tgt_lens, fastemit_lambda=0.01)
+        ),
         argnums=(0, 1),
     )(tok_logits, dur_logits)
     assert jnp.all(jnp.isfinite(g1_tok))
@@ -243,20 +317,30 @@ def test_tdt_loss_jaxtyping_dynamic_checks() -> None:
 @pytest.mark.parametrize("sigma", [0.0, 0.05])
 @pytest.mark.parametrize("blank_id", [0, 2])
 def test_hat_tdt_loss_matches_brute_force(
-    durations: Tuple[int, ...], sigma: float, blank_id: int
+    durations: tuple[int, ...], sigma: float, blank_id: int
 ) -> None:
-    rng = np.random.default_rng(777 + len(durations) + blank_id + int(sigma * 100))
+    rng = np.random.default_rng(
+        777 + len(durations) + blank_id + int(sigma * 100)
+    )
     batch, t_max, u_max, vocab = 3, 5, 3, 6
-    tok_logits = rng.normal(size=(batch, t_max, u_max + 1, vocab)).astype(np.float32)
-    dur_logits = rng.normal(size=(batch, t_max, u_max + 1, len(durations))).astype(np.float32)
+    tok_logits = rng.normal(size=(batch, t_max, u_max + 1, vocab)).astype(
+        np.float32
+    )
+    dur_logits = rng.normal(
+        size=(batch, t_max, u_max + 1, len(durations))
+    ).astype(np.float32)
     non_blank_ids = [v for v in range(vocab) if v != blank_id]
     targets = rng.choice(non_blank_ids, size=(batch, u_max)).astype(np.int32)
     input_lens = np.array([5, 3, 4], dtype=np.int32)
     target_lens = np.array([3, 2, 0], dtype=np.int32)
 
     # Verify HAT token probabilities form a valid normalized distribution summing to 1
-    hat_lp = np.asarray(hat_token_log_probs(jnp.asarray(tok_logits), blank_id=blank_id))
-    np.testing.assert_allclose(np.sum(np.exp(hat_lp), axis=-1), 1.0, rtol=1e-5, atol=1e-5)
+    hat_lp = np.asarray(
+        hat_token_log_probs(jnp.asarray(tok_logits), blank_id=blank_id)
+    )
+    np.testing.assert_allclose(
+        np.sum(np.exp(hat_lp), axis=-1), 1.0, rtol=1e-5, atol=1e-5
+    )
 
     losses = np.asarray(
         tdt_loss(
@@ -289,19 +373,25 @@ def test_hat_tdt_loss_matches_brute_force(
 
 @pytest.mark.parametrize("sigma", [0.0, 0.05])
 @pytest.mark.parametrize("blank_id", [0, 2])
-def test_hat_tdt_custom_vjp_matches_finite_differences(sigma: float, blank_id: int) -> None:
+def test_hat_tdt_custom_vjp_matches_finite_differences(
+    sigma: float, blank_id: int
+) -> None:
     rng = np.random.default_rng(1234 + blank_id)
     batch, t_max, u_max, vocab = 2, 4, 2, 5
     durations = (0, 1, 2, 3)
 
     tok_logits = jnp.asarray(
-        rng.normal(scale=0.5, size=(batch, t_max, u_max + 1, vocab)), dtype=jnp.float32
+        rng.normal(scale=0.5, size=(batch, t_max, u_max + 1, vocab)),
+        dtype=jnp.float32,
     )
     dur_logits = jnp.asarray(
-        rng.normal(scale=0.5, size=(batch, t_max, u_max + 1, len(durations))), dtype=jnp.float32
+        rng.normal(scale=0.5, size=(batch, t_max, u_max + 1, len(durations))),
+        dtype=jnp.float32,
     )
     non_blank_ids = [v for v in range(vocab) if v != blank_id]
-    targets = jnp.asarray(rng.choice(non_blank_ids, size=(batch, u_max)), dtype=jnp.int32)
+    targets = jnp.asarray(
+        rng.choice(non_blank_ids, size=(batch, u_max)), dtype=jnp.int32
+    )
     input_lens = jnp.asarray([4, 3], dtype=jnp.int32)
     target_lens = jnp.asarray([2, 1], dtype=jnp.int32)
 
@@ -321,14 +411,20 @@ def test_hat_tdt_custom_vjp_matches_finite_differences(sigma: float, blank_id: i
             )
         )
 
-    grad_tok, grad_dur = jax.grad(loss_fn, argnums=(0, 1))(tok_logits, dur_logits)
+    grad_tok, grad_dur = jax.grad(loss_fn, argnums=(0, 1))(
+        tok_logits, dur_logits
+    )
     assert jnp.all(jnp.isfinite(grad_tok))
     assert jnp.all(jnp.isfinite(grad_dur))
 
     # HAT key property: at u == target_len (blank-only states), non-blank logits get zero gradient
     non_blank_mask = np.arange(vocab) != blank_id
-    np.testing.assert_array_equal(np.asarray(grad_tok[0, :, 2, non_blank_mask]), 0.0)
-    np.testing.assert_array_equal(np.asarray(grad_tok[1, :, 1, non_blank_mask]), 0.0)
+    np.testing.assert_array_equal(
+        np.asarray(grad_tok[0, :, 2, non_blank_mask]), 0.0
+    )
+    np.testing.assert_array_equal(
+        np.asarray(grad_tok[1, :, 1, non_blank_mask]), 0.0
+    )
 
     eps = 1e-3
     num_grad_tok = np.zeros_like(tok_logits)
@@ -347,5 +443,9 @@ def test_hat_tdt_custom_vjp_matches_finite_differences(sigma: float, blank_id: i
         l_minus = float(loss_fn(tok_logits, dur_logits - delta))
         num_grad_dur[idx] = (l_plus - l_minus) / (2 * eps)
 
-    np.testing.assert_allclose(np.asarray(grad_tok), num_grad_tok, rtol=2e-3, atol=2e-3)
-    np.testing.assert_allclose(np.asarray(grad_dur), num_grad_dur, rtol=2e-3, atol=2e-3)
+    np.testing.assert_allclose(
+        np.asarray(grad_tok), num_grad_tok, rtol=2e-3, atol=2e-3
+    )
+    np.testing.assert_allclose(
+        np.asarray(grad_dur), num_grad_dur, rtol=2e-3, atol=2e-3
+    )

@@ -8,7 +8,7 @@ from typing import Any
 
 
 class TensorBoardLogger:
-    """Thin wrapper around ``tensorboardX.SummaryWriter`` with graceful fallback."""
+    """Thin wrapper around `tensorboardX.SummaryWriter` with graceful fallback."""
 
     def __init__(self, log_dir: str | os.PathLike[str] | None) -> None:
         self.log_dir = Path(log_dir) if log_dir is not None else None
@@ -74,7 +74,9 @@ class TensorBoardLogger:
             self.add_scalar("eval/frames_per_step", frames_per_step, step)
         if duration_distribution is not None:
             for dur_key, frac in duration_distribution.items():
-                self.add_scalar(f"eval/dur_{dur_key}_pct", float(frac) * 100.0, step)
+                self.add_scalar(
+                    f"eval/dur_{dur_key}_pct", float(frac) * 100.0, step
+                )
         self.flush()
 
     def log_split_eval(
@@ -87,20 +89,32 @@ class TensorBoardLogger:
         prefix = f"test/{split}"
         if greedy is not None:
             if "cer_pct" in greedy:
-                self.add_scalar(f"{prefix}_greedy_cer_pct", float(greedy["cer_pct"]), step)
+                self.add_scalar(
+                    f"{prefix}_greedy_cer_pct", float(greedy["cer_pct"]), step
+                )
             if "wer_pct" in greedy:
-                self.add_scalar(f"{prefix}_greedy_wer_pct", float(greedy["wer_pct"]), step)
+                self.add_scalar(
+                    f"{prefix}_greedy_wer_pct", float(greedy["wer_pct"]), step
+                )
             if "frames_per_step" in greedy:
                 self.add_scalar(
-                    f"{prefix}_frames_per_step", float(greedy["frames_per_step"]), step
+                    f"{prefix}_frames_per_step",
+                    float(greedy["frames_per_step"]),
+                    step,
                 )
             if "rtf" in greedy:
-                self.add_scalar(f"{prefix}_greedy_rtf", float(greedy["rtf"]), step)
+                self.add_scalar(
+                    f"{prefix}_greedy_rtf", float(greedy["rtf"]), step
+                )
         if beam is not None:
             if "cer_pct" in beam:
-                self.add_scalar(f"{prefix}_beam_cer_pct", float(beam["cer_pct"]), step)
+                self.add_scalar(
+                    f"{prefix}_beam_cer_pct", float(beam["cer_pct"]), step
+                )
             if "wer_pct" in beam:
-                self.add_scalar(f"{prefix}_beam_wer_pct", float(beam["wer_pct"]), step)
+                self.add_scalar(
+                    f"{prefix}_beam_wer_pct", float(beam["wer_pct"]), step
+                )
             if "rtf" in beam:
                 self.add_scalar(f"{prefix}_beam_rtf", float(beam["rtf"]), step)
         self.flush()

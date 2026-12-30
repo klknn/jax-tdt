@@ -1,7 +1,7 @@
 """Acoustic feature extraction (Log-Mel Fbank), speed perturbation, and SpecAugment.
 
-Concrete implementations of :class:`FeatureExtractorProtocol`,
-:class:`WaveformAugmentProtocol`, and :class:`FeatureAugmentProtocol`.
+Concrete implementations of `FeatureExtractor`, `WaveformAugment`,
+and `FeatureAugment`.
 """
 
 from __future__ import annotations
@@ -11,10 +11,9 @@ from fractions import Fraction
 
 import jax
 import jax.numpy as jnp
+from jaxtyping import Array, Float, Int, PRNGKeyArray, jaxtyped
 import numpy as np
 from scipy.signal import resample_poly
-
-from jaxtyping import Array, Float, Int, PRNGKeyArray, jaxtyped
 from typeguard import typechecked
 
 
@@ -58,7 +57,11 @@ def build_mel_filterbank(
 
     fb = np.zeros((n_freqs, n_mels), dtype=np.float32)
     for m in range(n_mels):
-        f_left, f_center, f_right = hz_points[m], hz_points[m + 1], hz_points[m + 2]
+        f_left, f_center, f_right = (
+            hz_points[m],
+            hz_points[m + 1],
+            hz_points[m + 2],
+        )
         left_slope = (fft_freqs - f_left) / max(f_center - f_left, 1e-8)
         right_slope = (f_right - fft_freqs) / max(f_right - f_center, 1e-8)
         fb[:, m] = np.maximum(0.0, np.minimum(left_slope, right_slope))
@@ -66,11 +69,15 @@ def build_mel_filterbank(
 
 
 def speed_perturb(waveform: np.ndarray, factor: float) -> np.ndarray:
-    """Resample waveform to change playback speed by ``factor`` (e.g., 0.9 or 1.1)."""
+    """Resample waveform to change playback speed by `factor` (e.g., 0.9 or 1.1)."""
     if abs(factor - 1.0) < 1e-6:
         return waveform.astype(np.float32, copy=False)
     frac = Fraction(1.0 / factor).limit_denominator(20)
-    out = resample_poly(waveform.astype(np.float32, copy=False), frac.numerator, frac.denominator)
+    out = resample_poly(
+        waveform.astype(np.float32, copy=False),
+        frac.numerator,
+        frac.denominator,
+    )
     return out.astype(np.float32, copy=False)
 
 
@@ -123,7 +130,7 @@ def extract_log_mel_fbank(
 
 
 class LogMelFeatureExtractor:
-    """Stateful-cache Log-Mel frontend satisfying :class:`FeatureExtractorProtocol`."""
+    """Stateful-cache Log-Mel frontend satisfying `FeatureExtractor`."""
 
     def __init__(self, config: FeatureConfig | None = None) -> None:
         self.config = config or FeatureConfig()
@@ -144,12 +151,14 @@ class LogMelFeatureExtractor:
         return self.config.n_mels
 
     def __call__(self, waveform: np.ndarray) -> np.ndarray:
-        return extract_log_mel_fbank(waveform, config=self.config, mel_fb=self._mel_fb)
+        return extract_log_mel_fbank(
+            waveform, config=self.config, mel_fb=self._mel_fb
+        )
 
 
 @dataclass(frozen=True)
 class SpeedPerturbAugment:
-    """Multi-speed waveform augmentation satisfying :class:`WaveformAugmentProtocol`."""
+    """Multi-speed waveform augmentation satisfying `WaveformAugment`."""
 
     factors: tuple[float, ...] = (0.9, 1.0, 1.1)
 
@@ -163,7 +172,7 @@ class SpeedPerturbAugment:
 
 @dataclass(frozen=True)
 class IdentityWaveformAugment:
-    """No-op waveform augmentation satisfying :class:`WaveformAugmentProtocol`."""
+    """No-op waveform augmentation satisfying `WaveformAugment`."""
 
     def __call__(self, waveform: np.ndarray) -> list[tuple[str, np.ndarray]]:
         return [("", waveform.astype(np.float32, copy=False))]
@@ -191,7 +200,9 @@ def spec_augment(
         rng, k_w, k_s = jax.random.split(rng, 3)
         f_w = jax.random.randint(k_w, (batch, 1), 0, freq_mask_param + 1)
         max_start = jnp.maximum(1, feat_dim - f_w)
-        f_s = (jax.random.uniform(k_s, (batch, 1)) * max_start).astype(jnp.int32)
+        f_s = (jax.random.uniform(k_s, (batch, 1)) * max_start).astype(
+            jnp.int32
+        )
         mask = (freq_grid >= f_s) & (freq_grid < f_s + f_w)
         out = jnp.where(mask[:, None, :], 0.0, out)
 
@@ -199,11 +210,17 @@ def spec_augment(
         rng, k_w, k_s = jax.random.split(rng, 3)
         max_t_w = jnp.minimum(
             time_mask_param,
-            jnp.maximum(1, (feat_lengths * max_time_mask_ratio).astype(jnp.int32)),
+            jnp.maximum(
+                1, (feat_lengths * max_time_mask_ratio).astype(jnp.int32)
+            ),
         )[:, None]
-        t_w = (jax.random.uniform(k_w, (batch, 1)) * (max_t_w + 1)).astype(jnp.int32)
+        t_w = (jax.random.uniform(k_w, (batch, 1)) * (max_t_w + 1)).astype(
+            jnp.int32
+        )
         max_start = jnp.maximum(1, feat_lengths[:, None] - t_w)
-        t_s = (jax.random.uniform(k_s, (batch, 1)) * max_start).astype(jnp.int32)
+        t_s = (jax.random.uniform(k_s, (batch, 1)) * max_start).astype(
+            jnp.int32
+        )
         mask = (time_grid >= t_s) & (time_grid < t_s + t_w)
         out = jnp.where(mask[:, :, None], 0.0, out)
 
@@ -213,7 +230,7 @@ def spec_augment(
 
 @dataclass(frozen=True)
 class SpecAugment:
-    """Configurable SpecAugment callable satisfying :class:`FeatureAugmentProtocol`."""
+    """Configurable SpecAugment callable satisfying `FeatureAugment`."""
 
     freq_mask_param: int = 15
     num_freq_masks: int = 2
@@ -242,7 +259,7 @@ class SpecAugment:
 
 @dataclass(frozen=True)
 class IdentityFeatureAugment:
-    """No-op feature augmentation satisfying :class:`FeatureAugmentProtocol`."""
+    """No-op feature augmentation satisfying `FeatureAugment`."""
 
     @jaxtyped(typechecker=typechecked)
     def __call__(

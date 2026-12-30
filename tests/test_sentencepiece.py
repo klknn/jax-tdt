@@ -12,7 +12,7 @@ from jax_tdt.librispeech import (
     GrainLibriSpeechDataLoader,
     parse_librispeech_split,
 )
-from jax_tdt.protocols import DataLoaderProtocol, TokenizerProtocol
+from jax_tdt.protocols import DataLoader, Tokenizer
 from jax_tdt.tokenizer import SentencePieceTokenizer
 
 
@@ -29,7 +29,7 @@ def test_sentencepiece_tokenizer_protocol_and_roundtrip(tmp_path: Path) -> None:
         vocab_size=48,
         model_type="bpe",
     )
-    assert isinstance(tok, TokenizerProtocol)
+    assert isinstance(tok, Tokenizer)
     assert tok.blank_id == 0
     assert tok.vocab_size == 49  # 48 pieces + blank
 
@@ -59,7 +59,11 @@ def test_librispeech_parse_and_grain_loader(tmp_path: Path) -> None:
     with open(chapter / "100-200.trans.txt", "w", encoding="utf-8") as f:
         for uid, txt in texts:
             f.write(f"{uid} {txt}\n")
-            wav = np.random.default_rng(0).normal(scale=0.05, size=(sr,)).astype(np.float32)
+            wav = (
+                np.random.default_rng(0)
+                .normal(scale=0.05, size=(sr,))
+                .astype(np.float32)
+            )
             sf.write(str(chapter / f"{uid}.flac"), wav, sr)
 
     records = parse_librispeech_split(tmp_path / "LibriSpeech" / "dev-clean")
@@ -82,7 +86,7 @@ def test_librispeech_parse_and_grain_loader(tmp_path: Path) -> None:
         time_buckets=(128, 256),
         target_buckets=(16, 32),
     )
-    assert isinstance(loader, DataLoaderProtocol)
+    assert isinstance(loader, DataLoader)
     assert len(loader) == 2
     batches = list(loader)
     assert len(batches) == 2

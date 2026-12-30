@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import os
-import re
-import tarfile
-import urllib.request
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+import os
 from pathlib import Path
+import re
+import tarfile
 from typing import SupportsIndex
+import urllib.request
 
 import grain.python as pygrain
 import numpy as np
@@ -20,9 +20,9 @@ from jax_tdt.features import (
     SpeedPerturbAugment,
 )
 from jax_tdt.protocols import (
-    FeatureExtractorProtocol,
-    TokenizerProtocol,
-    WaveformAugmentProtocol,
+    FeatureExtractor,
+    Tokenizer,
+    WaveformAugment,
 )
 
 AN4_URL = "https://dldata-public.s3.us-east-2.amazonaws.com/an4_sphere.tar.gz"
@@ -31,7 +31,7 @@ AN4_URL = "https://dldata-public.s3.us-east-2.amazonaws.com/an4_sphere.tar.gz"
 class CharTokenizer:
     """Character-level tokenizer for AN4 (blank=0, space=1, A-Z=2..27).
 
-    Satisfies :class:`jax_tdt.protocols.TokenizerProtocol`.
+    Satisfies `jax_tdt.protocols.Tokenizer`.
     """
 
     BLANK_TOKEN = "<blank>"
@@ -52,7 +52,9 @@ class CharTokenizer:
         ids: list[int] = []
         for ch in normalized:
             if ch not in self.token_to_id:
-                raise ValueError(f"Unsupported character {ch!r} in text {text!r}")
+                raise ValueError(
+                    f"Unsupported character {ch!r} in text {text!r}"
+                )
             ids.append(self.token_to_id[ch])
         return ids
 
@@ -72,17 +74,17 @@ class Utterance:
     utt_id: str
     speaker: str
     text: str
-    feats: np.ndarray        # float32 (T, F)
-    target_ids: np.ndarray   # int32 (U,)
+    feats: np.ndarray  # float32 (T, F)
+    target_ids: np.ndarray  # int32 (U,)
 
 
 @dataclass(frozen=True)
 class Batch:
     """Padded mini-batch ready for JAX/Flax training."""
 
-    feats: np.ndarray           # float32 (B, T_max, F)
-    feat_lengths: np.ndarray    # int32 (B,)
-    targets: np.ndarray         # int32 (B, U_max)
+    feats: np.ndarray  # float32 (B, T_max, F)
+    feat_lengths: np.ndarray  # int32 (B,)
+    targets: np.ndarray  # int32 (B, U_max)
     target_lengths: np.ndarray  # int32 (B,)
     texts: tuple[str, ...]
     utt_ids: tuple[str, ...]
@@ -93,7 +95,9 @@ def read_nist_sphere(path: str | os.PathLike[str]) -> tuple[np.ndarray, int]:
     with open(path, "rb") as f:
         magic = f.readline().decode("ascii").strip()
         if magic != "NIST_1A":
-            raise ValueError(f"Not a NIST_1A SPHERE file: {path} (got {magic!r})")
+            raise ValueError(
+                f"Not a NIST_1A SPHERE file: {path} (got {magic!r})"
+            )
         header_size = int(f.readline().decode("ascii").strip())
         f.seek(0)
         header_bytes = f.read(header_size)
@@ -149,14 +153,16 @@ def download_an4(data_dir: str | os.PathLike[str] = "data") -> Path:
     return an4_dir
 
 
-def _parse_an4_manifest(an4_dir: Path, split: str) -> list[tuple[str, str, Path, str]]:
+def _parse_an4_manifest(
+    an4_dir: Path, split: str
+) -> list[tuple[str, str, Path, str]]:
     """Parse AN4 fileids and transcription files for 'train' or 'test'."""
     fileids_path = an4_dir / "etc" / f"an4_{split}.fileids"
     trans_path = an4_dir / "etc" / f"an4_{split}.transcription"
 
-    with open(fileids_path, "r", encoding="utf-8") as f:
+    with open(fileids_path, encoding="utf-8") as f:
         fileids = [line.strip() for line in f if line.strip()]
-    with open(trans_path, "r", encoding="utf-8") as f:
+    with open(trans_path, encoding="utf-8") as f:
         trans_lines = [line.strip() for line in f if line.strip()]
 
     if len(fileids) != len(trans_lines):
@@ -165,10 +171,12 @@ def _parse_an4_manifest(an4_dir: Path, split: str) -> list[tuple[str, str, Path,
         )
 
     entries: list[tuple[str, str, Path, str]] = []
-    for fid, tline in zip(fileids, trans_lines):
+    for fid, tline in zip(fileids, trans_lines, strict=True):
         match = re.match(r"^(.*)\(([^()]+)\)\s*$", tline)
         if not match:
-            raise ValueError(f"Could not parse AN4 transcription line: {tline!r}")
+            raise ValueError(
+                f"Could not parse AN4 transcription line: {tline!r}"
+            )
         raw_text = match.group(1).replace("<s>", "").replace("</s>", "")
         text = " ".join(raw_text.strip().upper().split())
         utt_id = match.group(2).strip()
@@ -181,27 +189,27 @@ def _parse_an4_manifest(an4_dir: Path, split: str) -> list[tuple[str, str, Path,
 
 def load_an4_datasets(
     data_dir: str | os.PathLike[str] = "data",
-    tokenizer: TokenizerProtocol | None = None,
-    feature_extractor: FeatureExtractorProtocol | None = None,
-    waveform_augment: WaveformAugmentProtocol | None = None,
+    tokenizer: Tokenizer | None = None,
+    feature_extractor: FeatureExtractor | None = None,
+    waveform_augment: WaveformAugment | None = None,
     feature_config: FeatureConfig | None = None,
     val_speakers: int = 6,
     speed_factors: tuple[float, ...] = (0.9, 1.0, 1.1),
     seed: int = 42,
-) -> tuple[list[Utterance], list[Utterance], list[Utterance], TokenizerProtocol]:
+) -> tuple[list[Utterance], list[Utterance], list[Utterance], Tokenizer]:
     """Load AN4 train, speaker-disjoint val, and official test splits.
 
-    Accepts protocol-typed ``tokenizer``, ``feature_extractor``, and
-    ``waveform_augment`` (applied strictly to the training split).
+    Accepts protocol-typed `tokenizer`, `feature_extractor`, and
+    `waveform_augment` (applied strictly to the training split).
     """
     an4_dir = download_an4(data_dir)
-    tok: TokenizerProtocol = tokenizer if tokenizer is not None else CharTokenizer()
-    extractor: FeatureExtractorProtocol = (
+    tok: Tokenizer = tokenizer if tokenizer is not None else CharTokenizer()
+    extractor: FeatureExtractor = (
         feature_extractor
         if feature_extractor is not None
         else LogMelFeatureExtractor(feature_config or FeatureConfig())
     )
-    wav_aug: WaveformAugmentProtocol = (
+    wav_aug: WaveformAugment = (
         waveform_augment
         if waveform_augment is not None
         else SpeedPerturbAugment(factors=speed_factors)
@@ -213,7 +221,9 @@ def load_an4_datasets(
     speakers = sorted({spk for _, spk, _, _ in train_manifest})
     rng = np.random.default_rng(seed)
     rng.shuffle(speakers)
-    val_speaker_set = set(speakers[:val_speakers]) if val_speakers > 0 else set()
+    val_speaker_set = (
+        set(speakers[:val_speakers]) if val_speakers > 0 else set()
+    )
 
     train_utts: list[Utterance] = []
     val_utts: list[Utterance] = []
@@ -234,7 +244,9 @@ def load_an4_datasets(
             for suffix, aug_wav in wav_aug(wav):
                 feats = extractor(aug_wav)
                 train_utts.append(
-                    Utterance(f"{utt_id}{suffix}", speaker, text, feats, target_ids)
+                    Utterance(
+                        f"{utt_id}{suffix}", speaker, text, feats, target_ids
+                    )
                 )
 
     for utt_id, speaker, wav_path, text in test_manifest:
@@ -250,7 +262,9 @@ def load_an4_datasets(
     return train_utts, val_utts, test_utts, tok
 
 
-def _snap_to_bucket(length: int, buckets: tuple[int, ...], multiple: int) -> int:
+def _snap_to_bucket(
+    length: int, buckets: tuple[int, ...], multiple: int
+) -> int:
     for b in buckets:
         if length <= b:
             return b
@@ -308,13 +322,18 @@ def iterate_batches(
     indices = np.arange(len(utterances))
     if shuffle and rng is not None:
         if bucket_sort:
-            lengths = np.array([u.feats.shape[0] for u in utterances], dtype=np.float32)
-            noisy_lengths = lengths + rng.uniform(-15.0, 15.0, size=len(lengths))
+            lengths = np.array(
+                [u.feats.shape[0] for u in utterances], dtype=np.float32
+            )
+            noisy_lengths = lengths + rng.uniform(
+                -15.0, 15.0, size=len(lengths)
+            )
             indices = np.argsort(noisy_lengths)
             batches_idx = [
                 indices[i : i + batch_size]
                 for i in range(0, len(indices), batch_size)
-                if (not drop_last) or (len(indices[i : i + batch_size]) == batch_size)
+                if (not drop_last)
+                or (len(indices[i : i + batch_size]) == batch_size)
             ]
             batch_order = rng.permutation(len(batches_idx))
             for b_i in batch_order:
@@ -347,7 +366,7 @@ class UtteranceDataSource(pygrain.RandomAccessDataSource):
 
 
 class GrainDataLoader:
-    """pygrain-backed dataloader satisfying :class:`DataLoaderProtocol`."""
+    """pygrain-backed dataloader satisfying `DataLoader`."""
 
     def __init__(
         self,

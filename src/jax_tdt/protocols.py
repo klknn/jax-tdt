@@ -1,11 +1,11 @@
 """Structural Protocol abstractions for every pluggable component of the TDT ASR pipeline.
 
 Components defined here are loosely coupled and can be swapped independently:
-- Model components: :class:`EncoderProtocol`, :class:`PredictionNetworkProtocol`,
-  :class:`JoinerProtocol`
-- Text tokenization: :class:`TokenizerProtocol`
-- Acoustic frontend & augmentation: :class:`FeatureExtractorProtocol`,
-  :class:`WaveformAugmentProtocol`, :class:`FeatureAugmentProtocol`
+- Model components: `Encoder`, `PredictionNetwork`, `Joiner`
+- Text tokenization: `Tokenizer`
+- Acoustic frontend & augmentation: `FeatureExtractor`, `WaveformAugment`,
+  `FeatureAugment`
+- Data loading: `DataLoader`
 """
 
 from __future__ import annotations
@@ -13,13 +13,12 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from typing import Protocol, TypeVar, runtime_checkable
 
-import numpy as np
-
 from jaxtyping import Array, Float, Int, PRNGKeyArray, PyTree
+import numpy as np
 
 
 @runtime_checkable
-class EncoderProtocol(Protocol):
+class Encoder(Protocol):
     """Acoustic encoder mapping padded input features to subsampled representations."""
 
     def __call__(
@@ -28,16 +27,16 @@ class EncoderProtocol(Protocol):
         feat_lengths: Int[Array, "batch"],
         deterministic: bool = True,
     ) -> tuple[Float[Array, "batch sub_time enc_dim"], Int[Array, "batch"]]:
-        """Encode acoustic features and return ``(enc_out, enc_lengths)``."""
+        """Encode acoustic features and return `(enc_out, enc_lengths)`."""
         ...
 
 
 @runtime_checkable
-class PredictionNetworkProtocol(Protocol):
+class PredictionNetwork(Protocol):
     """Transducer prediction network (stateless embedding-only or recurrent).
 
     Exposes both full-sequence forward computation (for training) and opaque
-    single-step state transitions (``init_state`` / ``step``) for decoding.
+    single-step state transitions (`init_state` / `step`) for decoding.
     """
 
     vocab_size: int
@@ -69,7 +68,7 @@ class PredictionNetworkProtocol(Protocol):
 
 
 @runtime_checkable
-class JoinerProtocol(Protocol):
+class Joiner(Protocol):
     """TDT joint network combining encoder and predictor outputs into token & duration logits."""
 
     vocab_size: int
@@ -100,14 +99,14 @@ class JoinerProtocol(Protocol):
 
 
 @runtime_checkable
-class TokenizerProtocol(Protocol):
+class Tokenizer(Protocol):
     """Bidirectional text <-> token-ID converter (character, BPE, phoneme, etc.)."""
 
     blank_id: int
 
     @property
     def vocab_size(self) -> int:
-        """Total number of output symbols including ``blank_id``."""
+        """Total number of output symbols including `blank_id`."""
         ...
 
     def encode(self, text: str) -> list[int]:
@@ -120,7 +119,7 @@ class TokenizerProtocol(Protocol):
 
 
 @runtime_checkable
-class FeatureExtractorProtocol(Protocol):
+class FeatureExtractor(Protocol):
     """Acoustic frontend mapping a 1D float32 waveform to a 2D (time, feat) array."""
 
     @property
@@ -134,13 +133,13 @@ class FeatureExtractorProtocol(Protocol):
         ...
 
     def __call__(self, waveform: np.ndarray) -> np.ndarray:
-        """Extract acoustic features of shape ``(time, feature_dim)``."""
+        """Extract acoustic features of shape `(time, feature_dim)`."""
         ...
 
 
 @runtime_checkable
-class WaveformAugmentProtocol(Protocol):
-    """Offline/CPU waveform-level augmentation producing one or more ``(suffix, wav)`` views."""
+class WaveformAugment(Protocol):
+    """Offline/CPU waveform-level augmentation producing `(suffix, wav)` views."""
 
     def __call__(self, waveform: np.ndarray) -> list[tuple[str, np.ndarray]]:
         """Return augmented waveform variants tagged with utterance-ID suffixes."""
@@ -148,7 +147,7 @@ class WaveformAugmentProtocol(Protocol):
 
 
 @runtime_checkable
-class FeatureAugmentProtocol(Protocol):
+class FeatureAugment(Protocol):
     """On-device JAX feature-level augmentation (e.g. SpecAugment) applied during training."""
 
     def __call__(
@@ -165,7 +164,7 @@ _BatchT = TypeVar("_BatchT", covariant=True)
 
 
 @runtime_checkable
-class DataLoaderProtocol(Protocol[_BatchT]):
+class DataLoader(Protocol[_BatchT]):
     """Iterable mini-batch loader (e.g. pygrain-backed or custom)."""
 
     def __iter__(self) -> Iterator[_BatchT]:

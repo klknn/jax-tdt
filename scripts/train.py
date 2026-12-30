@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import argparse
-import dataclasses
-import json
-import time
 from pathlib import Path
-from typing import Any, cast
+import time
+from typing import cast
 
 import flax.serialization as serialization
 import jax
 import jax.numpy as jnp
+from jaxtyping import Array, Float, Int, PRNGKeyArray, PyTree, jaxtyped
 import numpy as np
 import optax
+from typeguard import typechecked
 
+from jax_tdt.checkpoint import save_checkpoint
 from jax_tdt.data import CharTokenizer, GrainDataLoader, load_an4_datasets
 from jax_tdt.decoding import decode_dataset
 from jax_tdt.features import (
@@ -26,39 +27,14 @@ from jax_tdt.features import (
 from jax_tdt.loss import tdt_loss
 from jax_tdt.metrics import compute_cer, compute_wer
 from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
-from jax_tdt.protocols import FeatureAugmentProtocol
-from jaxtyping import Array, Float, Int, PRNGKeyArray, PyTree, jaxtyped
-from typeguard import typechecked
-
-
-def count_parameters(params: PyTree) -> int:
-    return sum(int(x.size) for x in jax.tree_util.tree_leaves(params))
-
-
-def save_checkpoint(
-    path: Path,
-    params: PyTree,
-    model_config: TDTConfig,
-    feature_config: FeatureConfig,
-    metadata: dict[str, Any],
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(serialization.to_bytes(params))
-    meta_path = path.with_suffix(".json")
-    payload = {
-        "model_config": dataclasses.asdict(model_config),
-        "feature_config": dataclasses.asdict(feature_config),
-        "metadata": metadata,
-    }
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
+from jax_tdt.protocols import FeatureAugment
+from jax_tdt.train_utils import count_parameters, update_ema
 
 
 def build_train_and_eval_steps(
     model: TDTModel,
     optimizer: optax.GradientTransformation,
-    feature_augment: FeatureAugmentProtocol,
+    feature_augment: FeatureAugment,
     sigma: float,
     fastemit_lambda: float,
     ema_decay: float,
@@ -75,7 +51,9 @@ def build_train_and_eval_steps(
         target_lengths: Int[Array, "batch"],
         rng: PRNGKeyArray,
         step: Int[Array, ""],
-    ) -> tuple[PyTree, PyTree, optax.OptState, Float[Array, ""], Float[Array, ""]]:
+    ) -> tuple[
+        PyTree, PyTree, optax.OptState, Float[Array, ""], Float[Array, ""]
+    ]:
         aug_rng, drop_rng = jax.random.split(rng)
         aug_feats = feature_augment(feats, feat_lengths, aug_rng)
 
@@ -110,15 +88,7 @@ def build_train_and_eval_steps(
         updates, new_opt_state = optimizer.update(grads, opt_state, params)
         new_params = optax.apply_updates(params, updates)
 
-        eff_decay = jnp.minimum(
-            ema_decay,
-            (1.0 + step.astype(jnp.float32)) / (10.0 + step.astype(jnp.float32)),
-        )
-        new_ema_params = jax.tree_util.tree_map(
-            lambda e, p: eff_decay * e + (1.0 - eff_decay) * p,
-            ema_params,
-            new_params,
-        )
+        new_ema_params = update_ema(ema_params, new_params, step, ema_decay)
         return new_params, new_ema_params, new_opt_state, loss, grad_norm
 
     @jax.jit
@@ -158,7 +128,9 @@ def build_train_and_eval_steps(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train tiny TDT ASR model on AN4")
+    parser = argparse.ArgumentParser(
+        description="Train tiny TDT ASR model on AN4"
+    )
     parser.add_argument("--data-dir", type=str, default="data")
     parser.add_argument("--save-dir", type=str, default="checkpoints")
     parser.add_argument("--epochs", type=int, default=120)
@@ -169,7 +141,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ema-decay", type=float, default=0.995)
     parser.add_argument("--sigma", type=float, default=0.02)
     parser.add_argument("--fastemit-lambda", type=float, default=0.0)
-    parser.add_argument("--durations", type=int, nargs="+", default=[0, 1, 2, 3, 4])
+    parser.add_argument(
+        "--durations", type=int, nargs="+", default=[0, 1, 2, 3, 4]
+    )
     parser.add_argument("--d-model", type=int, default=192)
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--num-layers", type=int, default=6)
@@ -181,7 +155,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pred-embed-dim", type=int, default=64)
     parser.add_argument("--pred-context-size", type=int, default=2)
     parser.add_argument("--joint-dim", type=int, default=256)
-    parser.add_argument("--hat", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument(
+        "--hat", action=argparse.BooleanOptionalAction, default=False
+    )
     parser.add_argument("--dropout", type=float, default=0.15)
     parser.add_argument("--freq-mask", type=int, default=15)
     parser.add_argument("--time-mask", type=int, default=30)
@@ -264,7 +240,9 @@ def main() -> None:
 
     rng = jax.random.PRNGKey(args.seed)
     rng, init_rng = jax.random.split(rng)
-    dummy_feats = jnp.zeros((2, 64, feature_extractor.feature_dim), dtype=jnp.float32)
+    dummy_feats = jnp.zeros(
+        (2, 64, feature_extractor.feature_dim), dtype=jnp.float32
+    )
     dummy_lens = jnp.array([64, 48], dtype=jnp.int32)
     dummy_targets = jnp.ones((2, 8), dtype=jnp.int32)
     params = model.init(
@@ -348,7 +326,11 @@ def main() -> None:
         cur_lr = float(np.asarray(schedule(global_step)))
         ep_sec = time.time() - ep_t0
 
-        should_eval = (epoch % args.eval_every == 0) or (epoch == args.epochs) or (epoch == 1)
+        should_eval = (
+            (epoch % args.eval_every == 0)
+            or (epoch == args.epochs)
+            or (epoch == 1)
+        )
         if should_eval:
             val_losses = []
             for vbatch in val_loader:
@@ -363,7 +345,11 @@ def main() -> None:
             mean_val_loss = float(np.mean(val_losses))
 
             pred_ids, gstats = decode_dataset(
-                model, ema_params, val_feats, mode="greedy", max_symbols_per_step=5
+                model,
+                ema_params,
+                val_feats,
+                mode="greedy",
+                max_symbols_per_step=5,
             )
             val_hyps = [tokenizer.decode(ids) for ids in pred_ids]
             val_cer = compute_cer(val_refs, val_hyps).error_rate * 100.0
@@ -409,7 +395,11 @@ def main() -> None:
         ema_params,
         model_cfg,
         feature_cfg,
-        {"epoch": args.epochs, "global_step": global_step, "best_val_cer": best_val_cer},
+        {
+            "epoch": args.epochs,
+            "global_step": global_step,
+            "best_val_cer": best_val_cer,
+        },
     )
 
     best_path = save_dir / "best.msgpack"

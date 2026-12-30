@@ -55,7 +55,9 @@ def test_checkpoint_roundtrip_char_tokenizer(tmp_path: Path) -> None:
     )["params"]
 
     ckpt_path = tmp_path / "an4_best.msgpack"
-    save_checkpoint(ckpt_path, params, cfg, feat_cfg, {"epoch": 3, "val_cer": 4.2})
+    save_checkpoint(
+        ckpt_path, params, cfg, feat_cfg, {"epoch": 3, "val_cer": 4.2}
+    )
 
     loaded = load_checkpoint(ckpt_path)
     assert isinstance(loaded.tokenizer, CharTokenizer)
@@ -65,19 +67,25 @@ def test_checkpoint_roundtrip_char_tokenizer(tmp_path: Path) -> None:
     assert loaded.metadata == {"epoch": 3, "val_cer": 4.2}
 
     for orig, rest in zip(
-        jax.tree_util.tree_leaves(params), jax.tree_util.tree_leaves(loaded.params)
+        jax.tree_util.tree_leaves(params),
+        jax.tree_util.tree_leaves(loaded.params),
+        strict=True,
     ):
         np.testing.assert_allclose(np.asarray(orig), np.asarray(rest), atol=0.0)
 
 
-def test_checkpoint_roundtrip_sentencepiece_and_relocation(tmp_path: Path) -> None:
+def test_checkpoint_roundtrip_sentencepiece_and_relocation(
+    tmp_path: Path,
+) -> None:
     corpus = [
         "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG",
         "STREAMING TOKEN AND DURATION TRANSDUCER IN JAX",
         "LIBRISPEECH BENCHMARK EVALUATION PIPELINE",
     ] * 10
     spm_prefix = tmp_path / "run_a" / "spm_bpe_32"
-    tok = SentencePieceTokenizer.train(corpus, model_prefix=spm_prefix, vocab_size=32)
+    tok = SentencePieceTokenizer.train(
+        corpus, model_prefix=spm_prefix, vocab_size=32
+    )
 
     cfg = _tiny_cfg(tok.vocab_size)
     feat_cfg = FeatureConfig(n_mels=16)
@@ -103,19 +111,25 @@ def test_checkpoint_roundtrip_sentencepiece_and_relocation(tmp_path: Path) -> No
     loaded = load_checkpoint(ckpt_path)
     assert isinstance(loaded.tokenizer, SentencePieceTokenizer)
     assert loaded.tokenizer.vocab_size == tok.vocab_size
-    assert loaded.tokenizer.encode("THE QUICK FOX") == tok.encode("THE QUICK FOX")
+    assert loaded.tokenizer.encode("THE QUICK FOX") == tok.encode(
+        "THE QUICK FOX"
+    )
 
     # Simulate relocating checkpoint + spm model to a new directory
     reloc_dir = tmp_path / "run_b"
     reloc_dir.mkdir()
     for fname in ("best.msgpack", "best.json", "spm_bpe_32.model"):
-        (reloc_dir / fname).write_bytes((tmp_path / "run_a" / fname).read_bytes())
+        (reloc_dir / fname).write_bytes(
+            (tmp_path / "run_a" / fname).read_bytes()
+        )
     (tmp_path / "run_a" / "spm_bpe_32.model").unlink()
 
     loaded_reloc = load_checkpoint(reloc_dir / "best.msgpack")
     assert isinstance(loaded_reloc.tokenizer, SentencePieceTokenizer)
     assert loaded_reloc.spm_model_path == reloc_dir / "spm_bpe_32.model"
-    assert loaded_reloc.tokenizer.encode("THE QUICK FOX") == tok.encode("THE QUICK FOX")
+    assert loaded_reloc.tokenizer.encode("THE QUICK FOX") == tok.encode(
+        "THE QUICK FOX"
+    )
 
 
 def test_train_state_save_and_resume_roundtrip(tmp_path: Path) -> None:
@@ -164,14 +178,22 @@ def test_train_state_save_and_resume_roundtrip(tmp_path: Path) -> None:
     assert meta["global_update"] == 1234
     assert meta["best_metric"] == 18.25
     np.testing.assert_array_equal(np.asarray(r_rng), np.asarray(rng))
-    for a, b in zip(jax.tree_util.tree_leaves(params), jax.tree_util.tree_leaves(r_params)):
-        np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=0.0)
     for a, b in zip(
-        jax.tree_util.tree_leaves(ema_params), jax.tree_util.tree_leaves(r_ema)
+        jax.tree_util.tree_leaves(params),
+        jax.tree_util.tree_leaves(r_params),
+        strict=True,
     ):
         np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=0.0)
     for a, b in zip(
-        jax.tree_util.tree_leaves(opt_state), jax.tree_util.tree_leaves(r_opt)
+        jax.tree_util.tree_leaves(ema_params),
+        jax.tree_util.tree_leaves(r_ema),
+        strict=True,
+    ):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=0.0)
+    for a, b in zip(
+        jax.tree_util.tree_leaves(opt_state),
+        jax.tree_util.tree_leaves(r_opt),
+        strict=True,
     ):
         np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=0.0)
 
@@ -213,6 +235,8 @@ def test_checkpoint_roundtrip_scanned_remat_model(tmp_path: Path) -> None:
     loaded = load_checkpoint(ckpt_path)
     assert loaded.model_config == cfg
     for orig, rest in zip(
-        jax.tree_util.tree_leaves(params), jax.tree_util.tree_leaves(loaded.params)
+        jax.tree_util.tree_leaves(params),
+        jax.tree_util.tree_leaves(loaded.params),
+        strict=True,
     ):
         np.testing.assert_allclose(np.asarray(orig), np.asarray(rest), atol=0.0)

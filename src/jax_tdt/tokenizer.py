@@ -1,11 +1,11 @@
-"""SentencePiece subword tokenizer implementing :class:`TokenizerProtocol`."""
+"""SentencePiece subword tokenizer implementing `Tokenizer`."""
 
 from __future__ import annotations
 
-import os
-import tempfile
 from collections.abc import Iterable, Sequence
+import os
 from pathlib import Path
+import tempfile
 
 import sentencepiece as spm
 
@@ -13,9 +13,9 @@ import sentencepiece as spm
 class SentencePieceTokenizer:
     """SentencePiece BPE/Unigram tokenizer reserving ID 0 for TDT blank.
 
-    SentencePiece piece IDs ``0 .. sp_size - 1`` are shifted by ``+1`` so that
-    ``blank_id == 0`` never collides with ``<unk>`` or any subword piece.
-    Satisfies :class:`jax_tdt.protocols.TokenizerProtocol`.
+    SentencePiece piece IDs `0 .. sp_size - 1` are shifted by `+1` so that
+    `blank_id == 0` never collides with `<unk>` or any subword piece.
+    Satisfies `jax_tdt.protocols.Tokenizer`.
     """
 
     def __init__(self, model_path: str | os.PathLike[str]) -> None:
@@ -24,7 +24,9 @@ class SentencePieceTokenizer:
         self._sp = spm.SentencePieceProcessor()
         loaded = self._sp.Load(str(self.model_path))
         if not loaded:
-            raise RuntimeError(f"Failed to load SentencePiece model from {self.model_path}")
+            raise RuntimeError(
+                f"Failed to load SentencePiece model from {self.model_path}"
+            )
 
     @property
     def vocab_size(self) -> int:
@@ -39,7 +41,9 @@ class SentencePieceTokenizer:
         self.blank_id = int(state["blank_id"])  # type: ignore[arg-type]
         self._sp = spm.SentencePieceProcessor()
         if not self._sp.Load(str(self.model_path)):
-            raise RuntimeError(f"Failed to reload SentencePiece model from {self.model_path}")
+            raise RuntimeError(
+                f"Failed to reload SentencePiece model from {self.model_path}"
+            )
 
     def encode(self, text: str) -> list[int]:
         normalized = " ".join(text.strip().upper().split())
@@ -65,9 +69,9 @@ class SentencePieceTokenizer:
     ) -> SentencePieceTokenizer:
         """Train a SentencePiece model from normalized transcripts and load it.
 
-        Note: ``vocab_size`` is the SentencePiece subword vocabulary size; the
-        resulting tokenizer has ``tokenizer.vocab_size == vocab_size + 1``
-        including ``blank_id = 0``.
+        Note: `vocab_size` is the SentencePiece subword vocabulary size; the
+        resulting tokenizer has `tokenizer.vocab_size == vocab_size + 1`
+        including `blank_id = 0`.
         """
         prefix = Path(model_prefix)
         prefix.parent.mkdir(parents=True, exist_ok=True)
