@@ -28,7 +28,6 @@ from jax_tdt.bestrq import (
     bestrq_loss,
 )
 from jax_tdt.checkpoint import load_train_state, save_train_state
-from jax_tdt.data import CharTokenizer
 from jax_tdt.encoder import ConformerEncoder, TransformerEncoder
 from jax_tdt.features import FeatureConfig, LogMelFeatureExtractor
 from jax_tdt.librispeech import (
@@ -41,6 +40,21 @@ from jax_tdt.model import TDTConfig
 from jax_tdt.optim import OptimConfig, build_optimizer, resolve_schedule_steps
 from jax_tdt.tensorboard import TensorBoardLogger
 from jax_tdt.types import Array, Float, Int, PRNGKeyArray, PyTree, typechecked
+
+
+class _NoOpTokenizer:
+    """Zero-cost dummy tokenizer for unlabeled self-supervised BEST-RQ pretraining."""
+
+    vocab_size: int = 2
+    blank_id: int = 0
+
+    def encode(self, text: str) -> list[int]:
+        del text
+        return [1]
+
+    def decode(self, ids: Any) -> str:
+        del ids
+        return ""
 
 
 def _count_params(params: PyTree) -> int:
@@ -282,8 +296,8 @@ def main() -> None:
 
     feature_cfg = FeatureConfig()
     extractor = LogMelFeatureExtractor(feature_cfg)
-    # Tokenizer is unused by BEST-RQ; CharTokenizer keeps GrainLibriSpeechDataLoader lightweight
-    dummy_tok = CharTokenizer()
+    # Self-supervised BEST-RQ does not use text labels; skip tokenization overhead completely
+    dummy_tok = _NoOpTokenizer()
     train_loader = GrainLibriSpeechDataLoader(
         train_records,
         tokenizer=dummy_tok,
@@ -295,7 +309,7 @@ def main() -> None:
         speed_factors=(0.9, 1.0, 1.1),
         seed=args.seed,
         time_buckets=(768, 1280, 1600, 1920),
-        target_buckets=(128, 256, 384),
+        target_buckets=(4,),
         worker_count=args.worker_count,
         read_threads=args.read_threads,
     )
