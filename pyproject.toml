@@ -18,6 +18,7 @@ dependencies = [
     "soundfile>=0.12.0",
     "numpy>=1.26.0",
     "scipy>=1.13.0",
+    "flatbuffers>=24.0.0",
 ]
 
 [project.optional-dependencies]
@@ -41,7 +42,7 @@ addopts = "-v"
 
 [tool.pyright]
 pythonVersion = "3.12"
-include = ["src", "scripts", "tests"]
+include = ["src", "configs", "scripts", "tests"]
 typeCheckingMode = "standard"
 reportMissingTypeStubs = false
 reportPrivateImportUsage = false
@@ -49,7 +50,7 @@ reportPrivateImportUsage = false
 [tool.ruff]
 target-version = "py312"
 line-length = 80
-src = ["src", "scripts", "tests"]
+src = ["src", "configs", "scripts", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "UP", "B", "W"]

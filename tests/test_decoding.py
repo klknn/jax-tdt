@@ -20,28 +20,33 @@ from jax_tdt.decoding import (
     tdt_beam_search,
     tdt_greedy_decode,
 )
+from jax_tdt.encoder import build_conformer_encoder, build_transformer_encoder
+from jax_tdt.joiner import TDTJoiner
 from jax_tdt.loss import tdt_loss
-from jax_tdt.model import TDTConfig, build_tdt_model
+from jax_tdt.model import TDTModel
+from jax_tdt.predictor import (
+    LocalTransformerPredictionNetwork,
+    LSTMPredictionNetwork,
+    build_stateless_predictor,
+    build_v2_embed_predictor,
+)
+from jax_tdt.protocols import PredictionNetwork
 
 
 @pytest.mark.parametrize("hat", [False, True])
 def test_beam_search_matches_exact_tdt_marginal_probability(hat: bool) -> None:
     """With unbounded beam size, TDT beam search score equals -tdt_loss for any sequence."""
-    cfg = TDTConfig(
-        vocab_size=4,
-        blank_id=0,
+    model = TDTModel(
+        encoder=build_transformer_encoder(
+            d_model=16, num_heads=2, num_layers=1, d_ff=32, conv_channels=8
+        ),
+        predictor=build_stateless_predictor(
+            vocab_size=4, embed_dim=8, context_size=2
+        ),
+        joiner=TDTJoiner(vocab_size=4, num_durations=3, joint_dim=16),
         durations=(0, 1, 2),
-        d_model=16,
-        num_heads=2,
-        num_layers=1,
-        d_ff=32,
-        conv_channels=8,
-        pred_embed_dim=8,
-        pred_context_size=2,
-        joint_dim=16,
         hat=hat,
     )
-    model = build_tdt_model(cfg)
     rng = jax.random.PRNGKey(7)
     feats = jax.random.normal(
         rng, (1, 12, 16), dtype=jnp.float32
@@ -70,7 +75,7 @@ def test_beam_search_matches_exact_tdt_marginal_probability(hat: bool) -> None:
         blank_id=model.blank_id,
         beam_size=64,
         max_symbols_per_step=4,
-        top_k_tokens=cfg.vocab_size,
+        top_k_tokens=model.vocab_size,
     )
 
     best = hyps[0]
@@ -227,32 +232,50 @@ def test_jit_greedy_and_beam_match_python_reference(
     predictor_type: str, hat: bool
 ) -> None:
     """On-device while_loop greedy and lax.scan beam decoders match Python references across predictors."""
-    cfg = TDTConfig(
-        vocab_size=6,
-        blank_id=0,
+    vocab_size = 6
+    if predictor_type == "stateless":
+        pred: PredictionNetwork = build_stateless_predictor(
+            vocab_size=vocab_size, embed_dim=8, context_size=2
+        )
+    elif predictor_type == "v2_embed":
+        pred = build_v2_embed_predictor(
+            vocab_size=vocab_size,
+            embed_dim=8,
+            hidden_dim=16,
+            context_size=2,
+            num_heads=2,
+        )
+    elif predictor_type == "lstm":
+        pred = LSTMPredictionNetwork(
+            vocab_size=vocab_size, embed_dim=8, hidden_dim=16, num_layers=1
+        )
+    else:
+        pred = LocalTransformerPredictionNetwork(
+            vocab_size=vocab_size,
+            embed_dim=8,
+            hidden_dim=16,
+            num_heads=2,
+            num_layers=1,
+            d_ff=32,
+            left_context=3,
+        )
+    model = TDTModel(
+        encoder=build_conformer_encoder(
+            d_model=16,
+            num_heads=2,
+            num_layers=1,
+            d_ff=32,
+            conv_channels=8,
+            conv_kernel_size=3,
+            subsampling_factor=4,
+            causal=True,
+            left_context=4,
+        ),
+        predictor=pred,
+        joiner=TDTJoiner(vocab_size=vocab_size, num_durations=3, joint_dim=16),
         durations=(0, 1, 2),
-        encoder_type="conformer",
-        d_model=16,
-        num_heads=2,
-        num_layers=1,
-        d_ff=32,
-        conv_channels=8,
-        conv_kernel_size=3,
-        subsampling_factor=4,
-        causal=True,
-        left_context=4,
-        predictor_type=predictor_type,
-        pred_embed_dim=8,
-        pred_hidden_dim=16,
-        pred_num_layers=1,
-        pred_num_heads=2,
-        pred_d_ff=32,
-        pred_context_size=2,
-        pred_left_context=3,
-        joint_dim=16,
         hat=hat,
     )
-    model = build_tdt_model(cfg)
     rng = jax.random.PRNGKey(19)
     # Batch of 3 with varied lengths including an empty utterance (enc_len == 0)
     feats = jax.random.normal(rng, (3, 16, 16), dtype=jnp.float32)
@@ -280,7 +303,7 @@ def test_jit_greedy_and_beam_match_python_reference(
         params,
         beam_size=64,
         max_symbols_per_step=2,
-        top_k_tokens=cfg.vocab_size,
+        top_k_tokens=vocab_size,
         max_output_len=16,
     )
 
@@ -316,7 +339,7 @@ def test_jit_greedy_and_beam_match_python_reference(
             blank_id=model.blank_id,
             beam_size=64,
             max_symbols_per_step=2,
-            top_k_tokens=cfg.vocab_size,
+            top_k_tokens=vocab_size,
         )
         got_b_tokens = tuple(
             int(x)
@@ -330,25 +353,24 @@ def test_jit_greedy_and_beam_match_python_reference(
 
 def test_decode_dataset_greedy_and_beam() -> None:
     """Verify decode_dataset returns well-formed predictions and stats for greedy and beam modes."""
-    cfg = TDTConfig(
-        vocab_size=8,
-        blank_id=0,
+    model = TDTModel(
+        encoder=build_conformer_encoder(
+            d_model=16,
+            num_heads=2,
+            num_layers=2,
+            d_ff=32,
+            conv_channels=8,
+            conv_kernel_size=3,
+            scan_layers=True,
+            remat=True,
+        ),
+        predictor=build_stateless_predictor(
+            vocab_size=8, embed_dim=8, context_size=2
+        ),
+        joiner=TDTJoiner(vocab_size=8, num_durations=3, joint_dim=16),
         durations=(0, 1, 2),
-        encoder_type="conformer",
-        d_model=16,
-        num_heads=2,
-        num_layers=2,
-        d_ff=32,
-        conv_channels=8,
-        conv_kernel_size=3,
-        scan_layers=True,
-        remat=True,
-        pred_embed_dim=8,
-        pred_context_size=2,
-        joint_dim=16,
         hat=True,
     )
-    model = build_tdt_model(cfg)
     rng = jax.random.PRNGKey(29)
     feats_list = [
         np.asarray(

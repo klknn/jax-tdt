@@ -1,4 +1,4 @@
-"""Tests for checkpoint and resumable training-state serialization."""
+"""Tests for msgpack checkpoints, Python config loading, and StableHLO export."""
 
 from __future__ import annotations
 
@@ -8,44 +8,59 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import pytest
 
 from jax_tdt.checkpoint import (
-    load_checkpoint,
+    load_params,
     load_train_state,
-    save_checkpoint,
+    save_params,
     save_train_state,
 )
+from jax_tdt.config import BestRQExperiment, TDTExperiment, load_config
 from jax_tdt.data import CharTokenizer
-from jax_tdt.features import FeatureConfig
-from jax_tdt.model import TDTConfig, build_tdt_model
+from jax_tdt.decoding import decode_dataset
+from jax_tdt.encoder import build_conformer_encoder, build_transformer_encoder
+from jax_tdt.export import export_stablehlo, load_stablehlo
+from jax_tdt.joiner import TDTJoiner
+from jax_tdt.model import TDTModel
+from jax_tdt.predictor import build_stateless_predictor
 from jax_tdt.tokenizer import SentencePieceTokenizer
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
-def _tiny_cfg(vocab_size: int) -> TDTConfig:
-    return TDTConfig(
-        vocab_size=vocab_size,
-        blank_id=0,
+
+def _tiny_model(
+    vocab_size: int = 28,
+    *,
+    scan_layers: bool = False,
+    hat: bool = False,
+) -> TDTModel:
+    return TDTModel(
+        encoder=build_conformer_encoder(
+            d_model=16,
+            num_heads=2,
+            num_layers=2,
+            d_ff=32,
+            conv_channels=8,
+            conv_kernel_size=3,
+            subsampling_factor=4,
+            causal=True,
+            left_context=4,
+            scan_layers=scan_layers,
+            remat=scan_layers,
+        ),
+        predictor=build_stateless_predictor(
+            vocab_size=vocab_size, embed_dim=8, context_size=2
+        ),
+        joiner=TDTJoiner(vocab_size=vocab_size, num_durations=3, joint_dim=16),
         durations=(0, 1, 2),
-        d_model=16,
-        num_heads=2,
-        num_layers=1,
-        d_ff=32,
-        conv_channels=8,
-        causal=True,
-        left_context=8,
-        right_context=None,
-        pred_embed_dim=8,
-        pred_context_size=2,
-        joint_dim=16,
+        hat=hat,
     )
 
 
-def test_checkpoint_roundtrip_char_tokenizer(tmp_path: Path) -> None:
-    tok = CharTokenizer()
-    cfg = _tiny_cfg(tok.vocab_size)
-    feat_cfg = FeatureConfig(n_mels=16)
-    model = build_tdt_model(cfg)
-
+@pytest.mark.parametrize("scan_layers", [False, True])
+def test_params_msgpack_roundtrip(tmp_path: Path, scan_layers: bool) -> None:
+    model = _tiny_model(scan_layers=scan_layers, hat=True)
     params = model.init(
         jax.random.PRNGKey(0),
         jnp.zeros((1, 16, 16), dtype=jnp.float32),
@@ -54,87 +69,22 @@ def test_checkpoint_roundtrip_char_tokenizer(tmp_path: Path) -> None:
         deterministic=True,
     )["params"]
 
-    ckpt_path = tmp_path / "an4_best.msgpack"
-    save_checkpoint(
-        ckpt_path, params, cfg, feat_cfg, {"epoch": 3, "val_cer": 4.2}
-    )
+    ckpt_path = tmp_path / "best.msgpack"
+    save_params(ckpt_path, params)
+    assert not ckpt_path.with_suffix(".json").exists()
 
-    loaded = load_checkpoint(ckpt_path)
-    assert isinstance(loaded.tokenizer, CharTokenizer)
-    assert loaded.spm_model_path is None
-    assert loaded.model_config == cfg
-    assert loaded.feature_config == feat_cfg
-    assert loaded.metadata == {"epoch": 3, "val_cer": 4.2}
-
+    fresh = jax.tree_util.tree_map(jnp.zeros_like, params)
+    loaded = load_params(ckpt_path, fresh)
     for orig, rest in zip(
         jax.tree_util.tree_leaves(params),
-        jax.tree_util.tree_leaves(loaded.params),
+        jax.tree_util.tree_leaves(loaded),
         strict=True,
     ):
         np.testing.assert_allclose(np.asarray(orig), np.asarray(rest), atol=0.0)
 
 
-def test_checkpoint_roundtrip_sentencepiece_and_relocation(
-    tmp_path: Path,
-) -> None:
-    corpus = [
-        "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG",
-        "STREAMING TOKEN AND DURATION TRANSDUCER IN JAX",
-        "LIBRISPEECH BENCHMARK EVALUATION PIPELINE",
-    ] * 10
-    spm_prefix = tmp_path / "run_a" / "spm_bpe_32"
-    tok = SentencePieceTokenizer.train(
-        corpus, model_prefix=spm_prefix, vocab_size=32
-    )
-
-    cfg = _tiny_cfg(tok.vocab_size)
-    feat_cfg = FeatureConfig(n_mels=16)
-    model = build_tdt_model(cfg)
-    params = model.init(
-        jax.random.PRNGKey(1),
-        jnp.zeros((1, 16, 16), dtype=jnp.float32),
-        jnp.array([16], dtype=jnp.int32),
-        jnp.ones((1, 4), dtype=jnp.int32),
-        deterministic=True,
-    )["params"]
-
-    ckpt_path = tmp_path / "run_a" / "best.msgpack"
-    save_checkpoint(
-        ckpt_path,
-        params,
-        cfg,
-        feat_cfg,
-        {"epoch": 5, "dev_greedy_wer": 12.5},
-        spm_model_path=tok.model_path,
-    )
-
-    loaded = load_checkpoint(ckpt_path)
-    assert isinstance(loaded.tokenizer, SentencePieceTokenizer)
-    assert loaded.tokenizer.vocab_size == tok.vocab_size
-    assert loaded.tokenizer.encode("THE QUICK FOX") == tok.encode(
-        "THE QUICK FOX"
-    )
-
-    # Simulate relocating checkpoint + spm model to a new directory
-    reloc_dir = tmp_path / "run_b"
-    reloc_dir.mkdir()
-    for fname in ("best.msgpack", "best.json", "spm_bpe_32.model"):
-        (reloc_dir / fname).write_bytes(
-            (tmp_path / "run_a" / fname).read_bytes()
-        )
-    (tmp_path / "run_a" / "spm_bpe_32.model").unlink()
-
-    loaded_reloc = load_checkpoint(reloc_dir / "best.msgpack")
-    assert isinstance(loaded_reloc.tokenizer, SentencePieceTokenizer)
-    assert loaded_reloc.spm_model_path == reloc_dir / "spm_bpe_32.model"
-    assert loaded_reloc.tokenizer.encode("THE QUICK FOX") == tok.encode(
-        "THE QUICK FOX"
-    )
-
-
-def test_train_state_save_and_resume_roundtrip(tmp_path: Path) -> None:
-    cfg = _tiny_cfg(vocab_size=28)
-    model = build_tdt_model(cfg)
+def test_train_state_msgpack_roundtrip(tmp_path: Path) -> None:
+    model = _tiny_model()
     rng = jax.random.PRNGKey(9)
     params = model.init(
         rng,
@@ -147,7 +97,6 @@ def test_train_state_save_and_resume_roundtrip(tmp_path: Path) -> None:
 
     optimizer = optax.chain(optax.clip_by_global_norm(5.0), optax.adamw(1e-3))
     opt_state = optimizer.init(params)
-    # Run one dummy update so optimizer moments are non-zero
     fake_grads = jax.tree_util.tree_map(jnp.ones_like, params)
     updates, opt_state = optimizer.update(fake_grads, opt_state, params)
     params = optax.apply_updates(params, updates)
@@ -163,24 +112,18 @@ def test_train_state_save_and_resume_roundtrip(tmp_path: Path) -> None:
         global_update=1234,
         best_metric=18.25,
     )
+    assert not state_path.with_suffix(".json").exists()
 
-    fresh_params = jax.tree_util.tree_map(jnp.zeros_like, params)
-    fresh_opt_state = optimizer.init(fresh_params)
-    r_params, r_ema, r_opt, r_rng, meta = load_train_state(
-        state_path,
-        fresh_params,
-        fresh_params,
-        fresh_opt_state,
-        jax.random.PRNGKey(0),
+    fresh = jax.tree_util.tree_map(jnp.zeros_like, params)
+    r_p, r_ema, r_opt, r_rng, ep, upd, best = load_train_state(
+        state_path, fresh, fresh, optimizer.init(fresh), jax.random.PRNGKey(0)
     )
-
-    assert meta["epoch"] == 4
-    assert meta["global_update"] == 1234
-    assert meta["best_metric"] == 18.25
+    assert (ep, upd) == (4, 1234)
+    assert np.isclose(best, 18.25)
     np.testing.assert_array_equal(np.asarray(r_rng), np.asarray(rng))
     for a, b in zip(
         jax.tree_util.tree_leaves(params),
-        jax.tree_util.tree_leaves(r_params),
+        jax.tree_util.tree_leaves(r_p),
         strict=True,
     ):
         np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=0.0)
@@ -198,45 +141,107 @@ def test_train_state_save_and_resume_roundtrip(tmp_path: Path) -> None:
         np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=0.0)
 
 
-def test_checkpoint_roundtrip_scanned_remat_model(tmp_path: Path) -> None:
-    tok = CharTokenizer()
-    cfg = TDTConfig(
-        vocab_size=tok.vocab_size,
-        blank_id=0,
+@pytest.mark.parametrize(
+    ("name", "expected_cls"),
+    [
+        ("an4.py", TDTExperiment),
+        ("ls100_streaming.py", TDTExperiment),
+        ("ls960_streaming.py", TDTExperiment),
+        ("bestrq_ls960.py", BestRQExperiment),
+        ("librilight_1h_ft.py", TDTExperiment),
+    ],
+)
+def test_load_lingvo_style_python_configs(
+    name: str, expected_cls: type
+) -> None:
+    cfg = load_config(_REPO_ROOT / "configs" / name)
+    assert isinstance(cfg, expected_cls)
+    if isinstance(cfg, TDTExperiment):
+        model = cfg.build_model(32)
+        assert isinstance(model, TDTModel)
+        assert model.vocab_size == 32
+
+
+@pytest.mark.parametrize("use_spm", [False, True])
+def test_stablehlo_export_and_inference_matches_flax(
+    tmp_path: Path, use_spm: bool
+) -> None:
+    if use_spm:
+        corpus = [
+            "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG",
+            "STABLEHLO EXPORT FOR TOKEN AND DURATION TRANSDUCER",
+        ] * 10
+        tok = SentencePieceTokenizer.train(
+            corpus, model_prefix=tmp_path / "spm", vocab_size=32
+        )
+        spm_path: Path | None = tok.model_path
+    else:
+        tok = CharTokenizer()
+        spm_path = None
+
+    model = TDTModel(
+        encoder=build_transformer_encoder(
+            d_model=16,
+            num_heads=2,
+            num_layers=1,
+            d_ff=32,
+            conv_channels=8,
+            causal=True,
+            left_context=4,
+        ),
+        predictor=build_stateless_predictor(
+            vocab_size=tok.vocab_size, embed_dim=8, context_size=2
+        ),
+        joiner=TDTJoiner(
+            vocab_size=tok.vocab_size, num_durations=3, joint_dim=16
+        ),
         durations=(0, 1, 2),
-        encoder_type="conformer",
-        d_model=16,
-        num_heads=2,
-        num_layers=3,
-        d_ff=32,
-        conv_channels=8,
-        conv_kernel_size=3,
-        causal=True,
-        left_context=4,
-        scan_layers=True,
-        remat=True,
-        pred_embed_dim=8,
-        pred_context_size=2,
-        joint_dim=16,
         hat=True,
     )
-    feat_cfg = FeatureConfig(n_mels=16)
-    model = build_tdt_model(cfg)
+    rng = jax.random.PRNGKey(31)
     params = model.init(
-        jax.random.PRNGKey(11),
-        jnp.zeros((1, 16, 16), dtype=jnp.float32),
-        jnp.array([16], dtype=jnp.int32),
-        jnp.ones((1, 3), dtype=jnp.int32),
+        rng,
+        jnp.zeros((1, 32, 16), jnp.float32),
+        jnp.array([32], jnp.int32),
+        jnp.ones((1, 3), jnp.int32),
         deterministic=True,
     )["params"]
 
-    ckpt_path = tmp_path / "scanned_best.msgpack"
-    save_checkpoint(ckpt_path, params, cfg, feat_cfg, {"epoch": 1})
-    loaded = load_checkpoint(ckpt_path)
-    assert loaded.model_config == cfg
-    for orig, rest in zip(
-        jax.tree_util.tree_leaves(params),
-        jax.tree_util.tree_leaves(loaded.params),
-        strict=True,
-    ):
-        np.testing.assert_allclose(np.asarray(orig), np.asarray(rest), atol=0.0)
+    saved_dir = export_stablehlo(
+        model,
+        params,
+        tmp_path / "saved_model",
+        feat_dim=16,
+        beam_size=4,
+        max_symbols_per_step=5,
+        max_output_len=64,
+        spm_model_path=spm_path,
+        platforms=("cpu",),
+        save_mlir=True,
+    )
+    assert (saved_dir / "greedy.stablehlo").is_file()
+    assert (saved_dir / "beam.stablehlo").is_file()
+    assert (saved_dir / "greedy.mlir").is_file()
+
+    # Dynamic batch & time test with 3 variable-length utterances
+    feats_list = [
+        np.asarray(
+            jax.random.normal(jax.random.PRNGKey(10 + i), (20 + 8 * i, 16))
+        )
+        for i in range(3)
+    ]
+
+    for mode in ("greedy", "beam"):
+        flax_ids, _ = decode_dataset(
+            model,
+            params,
+            feats_list,
+            mode=mode,
+            beam_size=4,
+            max_symbols_per_step=5,
+        )
+        flax_hyps = [tok.decode(ids) for ids in flax_ids]
+
+        asr = load_stablehlo(saved_dir, mode=mode)
+        shlo_hyps = asr.decode_utterances(feats_list, batch_size=2)
+        assert shlo_hyps == flax_hyps

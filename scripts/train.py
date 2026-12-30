@@ -1,452 +1,784 @@
-"""Train a tiny Transformer + Stateless Predictor TDT model on CMU AN4."""
+"""Unified trainer for Lingvo-style Python experiment configs (TDT & BEST-RQ)."""
 
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
 import argparse
+from collections.abc import Sequence
 from pathlib import Path
 import time
-from typing import cast
+from typing import Any, cast
 
-import flax.serialization as serialization
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, Float, Int, PRNGKeyArray, PyTree, jaxtyped
+from jaxtyping import Array, Float, Int, PRNGKeyArray, PyTree
 import numpy as np
 import optax
-from typeguard import typechecked
+import soundfile as sf
 
-from jax_tdt.checkpoint import save_checkpoint
-from jax_tdt.data import CharTokenizer, GrainDataLoader, load_an4_datasets
+from jax_tdt.bestrq import (
+    BestRQModel,
+    RandomProjectionQuantizer,
+    apply_bestrq_mask,
+    bestrq_loss,
+)
+from jax_tdt.checkpoint import (
+    load_params,
+    load_train_state,
+    save_params,
+    save_train_state,
+)
+from jax_tdt.config import BestRQExperiment, TDTExperiment, load_config
+from jax_tdt.data import (
+    CharTokenizer,
+    GrainDataLoader,
+    load_an4_datasets,
+)
 from jax_tdt.decoding import decode_dataset
-from jax_tdt.features import (
-    FeatureConfig,
-    LogMelFeatureExtractor,
-    SpecAugment,
-    SpeedPerturbAugment,
+from jax_tdt.export import export_stablehlo
+from jax_tdt.features import LogMelFeatureExtractor, SpeedPerturbAugment
+from jax_tdt.librispeech import (
+    GrainLibriSpeechDataLoader,
+    LibriSpeechRecord,
+    download_librispeech_split,
+    parse_librispeech_split,
 )
 from jax_tdt.loss import tdt_loss
 from jax_tdt.metrics import compute_cer, compute_wer
-from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
-from jax_tdt.protocols import FeatureAugment
-from jax_tdt.train_utils import count_parameters, update_ema
+from jax_tdt.model import TDTModel
+from jax_tdt.optim import build_optimizer
+from jax_tdt.protocols import Tokenizer
+from jax_tdt.tensorboard import TensorBoardLogger
+from jax_tdt.tokenizer import SentencePieceTokenizer
+from jax_tdt.train_utils import (
+    configure_jax,
+    count_parameters,
+    load_librispeech_splits,
+    update_ema,
+)
 
 
-def build_train_and_eval_steps(
+class _NoOpTokenizer:
+    """Zero-overhead tokenizer stub for unlabeled BEST-RQ pretraining."""
+
+    blank_id: int = 0
+
+    @property
+    def vocab_size(self) -> int:
+        return 1
+
+    def encode(self, text: str) -> list[int]:
+        del text
+        return [0]
+
+    def decode(self, ids: Sequence[int]) -> str:
+        del ids
+        return ""
+
+
+def _extract_ls_eval(
+    records: list[LibriSpeechRecord],
+    extractor: LogMelFeatureExtractor,
+    max_utts: int | None,
+) -> tuple[list[np.ndarray], list[str], float]:
+    subset = records[:max_utts] if max_utts is not None else records
+    feats, refs, total_sec = [], [], 0.0
+    for rec in subset:
+        wav, _ = sf.read(str(rec.audio_path), dtype="float32")
+        feats.append(extractor(wav.mean(axis=-1) if wav.ndim > 1 else wav))
+        refs.append(rec.text)
+        total_sec += rec.duration_sec
+    return feats, refs, total_sec
+
+
+def _eval_split(
     model: TDTModel,
-    optimizer: optax.GradientTransformation,
-    feature_augment: FeatureAugment,
-    sigma: float,
-    fastemit_lambda: float,
-    ema_decay: float,
-):
-    @jax.jit
-    @jaxtyped(typechecker=typechecked)
-    def train_step(
-        params: PyTree,
-        ema_params: PyTree,
-        opt_state: optax.OptState,
-        feats: Float[Array, "batch time feat"],
-        feat_lengths: Int[Array, "batch"],
-        targets: Int[Array, "batch target"],
-        target_lengths: Int[Array, "batch"],
-        rng: PRNGKeyArray,
-        step: Int[Array, ""],
-    ) -> tuple[
-        PyTree, PyTree, optax.OptState, Float[Array, ""], Float[Array, ""]
-    ]:
-        aug_rng, drop_rng = jax.random.split(rng)
-        aug_feats = feature_augment(feats, feat_lengths, aug_rng)
+    params: PyTree,
+    tokenizer: Tokenizer,
+    feats: list[np.ndarray],
+    refs: list[str],
+    *,
+    mode: str = "greedy",
+    beam_size: int = 8,
+) -> tuple[float, float, float]:
+    pred_ids, stats = decode_dataset(
+        model,
+        params,
+        feats,
+        mode=mode,
+        beam_size=beam_size,
+        max_symbols_per_step=5,
+    )
+    hyps = [tokenizer.decode(ids) for ids in pred_ids]
+    cer = compute_cer(refs, hyps).error_rate * 100.0
+    wer = compute_wer(refs, hyps).error_rate * 100.0
+    return cer, wer, float(stats.get("frames_per_step", 0.0))
 
-        def loss_fn(p: PyTree) -> Float[Array, ""]:
-            tok_logits, dur_logits, enc_lengths = cast(
+
+def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
+    workdir = Path(cfg.workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    extractor = LogMelFeatureExtractor(cfg.feature_config)
+    spm_path: Path | None = None
+
+    if cfg.dataset == "an4":
+        train_u, val_u, test_u, tokenizer = load_an4_datasets(
+            data_dir=cfg.data_dir,
+            tokenizer=CharTokenizer(),
+            feature_extractor=extractor,
+            waveform_augment=SpeedPerturbAugment(cfg.speed_factors),
+            val_speakers=cfg.val_speakers,
+            seed=cfg.seed,
+        )
+        train_loader = GrainDataLoader(
+            train_u,
+            batch_size=cfg.batch_size,
+            shuffle=True,
+            drop_last=True,
+            seed=cfg.seed,
+            pad_token_id=tokenizer.blank_id,
+        )
+        dev_feats = [u.feats for u in val_u]
+        dev_refs = [u.text for u in val_u]
+        extra_dev = None
+        test_sets = [
+            ("test", [u.feats for u in test_u], [u.text for u in test_u])
+        ]
+    else:
+        train_recs = load_librispeech_splits(
+            cfg.train_splits, cfg.data_dir, cfg.max_duration_sec
+        )
+        dev_recs = parse_librispeech_split(
+            download_librispeech_split(cfg.dev_split, cfg.data_dir),
+            max_duration_sec=None,
+        )
+        spm_prefix = workdir / f"spm_{cfg.spm_type}_{cfg.spm_vocab_size}"
+        spm_path = spm_prefix.with_suffix(".model")
+        tokenizer = (
+            SentencePieceTokenizer(spm_path)
+            if spm_path.exists()
+            else SentencePieceTokenizer.train(
+                (r.text for r in train_recs),
+                model_prefix=spm_prefix,
+                vocab_size=cfg.spm_vocab_size,
+                model_type=cfg.spm_type,
+            )
+        )
+        train_loader = GrainLibriSpeechDataLoader(
+            train_recs,
+            tokenizer=tokenizer,
+            feature_extractor=extractor,
+            batch_size=cfg.batch_size,
+            shuffle=True,
+            bucket_sort=cfg.bucket_sort,
+            drop_last=True,
+            speed_factors=cfg.speed_factors,
+            seed=cfg.seed,
+            time_buckets=cfg.time_buckets,
+            target_buckets=cfg.target_buckets,
+            read_threads=cfg.read_threads,
+        )
+        dev_feats, dev_refs, _ = _extract_ls_eval(
+            dev_recs, extractor, cfg.eval_max_utts
+        )
+        extra_dev = None
+        if cfg.extra_dev_split:
+            e_recs = parse_librispeech_split(
+                download_librispeech_split(cfg.extra_dev_split, cfg.data_dir),
+                max_duration_sec=None,
+            )
+            extra_dev = _extract_ls_eval(e_recs, extractor, cfg.eval_max_utts)
+        test_sets = []
+        for sp in cfg.test_splits:
+            t_recs = parse_librispeech_split(
+                download_librispeech_split(sp, cfg.data_dir),
+                max_duration_sec=None,
+            )
+            tf, tr, _ = _extract_ls_eval(t_recs, extractor, cfg.eval_max_utts)
+            test_sets.append((sp, tf, tr))
+
+    model = cfg.build_model(tokenizer.vocab_size)
+    rng = jax.random.PRNGKey(cfg.seed)
+    rng, init_rng = jax.random.split(rng)
+    params = model.init(
+        init_rng,
+        jnp.zeros((2, 64, extractor.feature_dim), jnp.float32),
+        jnp.array([64, 48], jnp.int32),
+        jnp.ones((2, 8), jnp.int32),
+        deterministic=True,
+    )["params"]
+
+    if cfg.init_encoder_from and not resume:
+        p_dict = dict(cast(dict[str, Any], params))
+        p_dict["encoder"] = load_params(
+            cfg.init_encoder_from, p_dict["encoder"]
+        )
+        params = p_dict
+        print(f"Loaded pretrained encoder from {cfg.init_encoder_from}")
+
+    ema_params = params
+    updates_per_epoch = max(1, len(train_loader) // cfg.grad_accum)
+    total_updates = (
+        cfg.max_updates
+        if cfg.max_updates is not None
+        else max(1, cfg.epochs * updates_per_epoch)
+    )
+    max_epochs = (
+        (total_updates + updates_per_epoch - 1) // updates_per_epoch
+        if cfg.max_updates is not None
+        else cfg.epochs
+    )
+    optimizer, schedule = build_optimizer(cfg.optimizer, total_updates)
+    opt_state = optimizer.init(params)
+    print(
+        f"TDT model params={count_parameters(params):,} | "
+        f"total_updates={total_updates:,} | opt={cfg.optimizer.optimizer}",
+        flush=True,
+    )
+
+    start_epoch, global_update, best_wer = 1, 0, float("inf")
+    state_path = workdir / "train_state.msgpack"
+    if resume and state_path.exists():
+        (
+            params,
+            ema_params,
+            opt_state,
+            rng,
+            last_ep,
+            global_update,
+            best_wer,
+        ) = load_train_state(state_path, params, ema_params, opt_state, rng)
+        start_epoch = last_ep + 1
+        print(f"Resumed from update={global_update}, best_wer={best_wer:.2f}%")
+
+    def _loss_and_grads(
+        p: PyTree,
+        feats: Array,
+        feat_lens: Array,
+        targets: Array,
+        tgt_lens: Array,
+        step_rng: PRNGKeyArray,
+    ) -> tuple[Array, PyTree]:
+        aug_rng, drop_rng = jax.random.split(step_rng)
+        aug_feats = cfg.feature_augment(feats, feat_lens, aug_rng)
+
+        def _loss(pp: PyTree) -> Float[Array, ""]:
+            tok_l, dur_l, enc_l = cast(
                 tuple[Array, Array, Array],
                 model.apply(
-                    {"params": p},
+                    {"params": pp},
                     aug_feats,
-                    feat_lengths,
+                    feat_lens,
                     targets,
                     deterministic=False,
                     rngs={"dropout": drop_rng},
                 ),
             )
-            per_ex_loss = tdt_loss(
-                tok_logits,
-                dur_logits,
-                targets,
-                enc_lengths,
-                target_lengths,
-                durations=model.durations,
-                blank_id=model.blank_id,
-                sigma=sigma,
-                fastemit_lambda=fastemit_lambda,
-                hat=model.hat,
+            return jnp.mean(
+                tdt_loss(
+                    tok_l,
+                    dur_l,
+                    targets,
+                    enc_l,
+                    tgt_lens,
+                    durations=model.durations,
+                    blank_id=model.blank_id,
+                    sigma=cfg.sigma,
+                    fastemit_lambda=cfg.fastemit_lambda,
+                    hat=model.hat,
+                )
             )
-            return jnp.mean(per_ex_loss)
 
-        loss, grads = jax.value_and_grad(loss_fn)(params)
-        grad_norm = optax.global_norm(grads)
-        updates, new_opt_state = optimizer.update(grads, opt_state, params)
-        new_params = optax.apply_updates(params, updates)
+        return jax.value_and_grad(_loss)(p)
 
-        new_ema_params = update_ema(ema_params, new_params, step, ema_decay)
-        return new_params, new_ema_params, new_opt_state, loss, grad_norm
+    def _apply(
+        p: PyTree,
+        ema: PyTree,
+        ost: optax.OptState,
+        grads: PyTree,
+        loss: Array,
+        step: Int[Array, ""],
+    ) -> tuple[PyTree, PyTree, optax.OptState, Array, Array]:
+        if cfg.freeze_encoder_steps > 0:
+            frozen = step < jnp.int32(cfg.freeze_encoder_steps)
+            grads = dict(cast(dict[str, Any], grads))
+            grads["encoder"] = jax.tree_util.tree_map(
+                lambda g: jnp.where(frozen, jnp.zeros_like(g), g),
+                grads["encoder"],
+            )
+        gnorm = optax.global_norm(grads)
+        updates, new_ost = optimizer.update(grads, ost, p)
+        if cfg.freeze_encoder_steps > 0 or cfg.encoder_lr_scale != 1.0:
+            scale = (
+                jnp.where(
+                    step < jnp.int32(cfg.freeze_encoder_steps),
+                    jnp.float32(0.0),
+                    jnp.float32(cfg.encoder_lr_scale),
+                )
+                if cfg.freeze_encoder_steps > 0
+                else jnp.float32(cfg.encoder_lr_scale)
+            )
+            updates = dict(cast(dict[str, Any], updates))
+            updates["encoder"] = jax.tree_util.tree_map(
+                lambda u: u * scale, updates["encoder"]
+            )
+        new_p = optax.apply_updates(p, updates)
+        return (
+            new_p,
+            update_ema(ema, new_p, step, cfg.ema_decay),
+            new_ost,
+            loss,
+            gnorm,
+        )
 
     @jax.jit
-    @jaxtyped(typechecker=typechecked)
-    def eval_loss_step(
-        params: PyTree,
-        feats: Float[Array, "batch time feat"],
-        feat_lengths: Int[Array, "batch"],
-        targets: Int[Array, "batch target"],
-        target_lengths: Int[Array, "batch"],
-    ) -> Float[Array, ""]:
-        tok_logits, dur_logits, enc_lengths = cast(
-            tuple[Array, Array, Array],
-            model.apply(
-                {"params": params},
-                feats,
-                feat_lengths,
-                targets,
-                deterministic=True,
-            ),
+    def init_acc(p: PyTree) -> tuple[Array, PyTree]:
+        return jnp.float32(0.0), jax.tree_util.tree_map(jnp.zeros_like, p)
+
+    @jax.jit
+    def acc_step(
+        al: Array,
+        ag: PyTree,
+        p: PyTree,
+        x: Array,
+        xl: Array,
+        y: Array,
+        yl: Array,
+        r: PRNGKeyArray,
+    ) -> tuple[Array, PyTree]:
+        loss, grads = _loss_and_grads(p, x, xl, y, yl, r)
+        return al + loss, jax.tree_util.tree_map(jnp.add, ag, grads)
+
+    @jax.jit
+    def apply_acc(
+        p: PyTree,
+        ema: PyTree,
+        ost: optax.OptState,
+        al: Array,
+        ag: PyTree,
+        st: Array,
+    ) -> tuple[PyTree, PyTree, optax.OptState, Array, Array]:
+        inv = jnp.float32(1.0 / float(cfg.grad_accum))
+        return _apply(
+            p,
+            ema,
+            ost,
+            jax.tree_util.tree_map(lambda g: g * inv, ag),
+            al * inv,
+            st,
         )
-        per_ex_loss = tdt_loss(
-            tok_logits,
-            dur_logits,
-            targets,
-            enc_lengths,
-            target_lengths,
-            durations=model.durations,
-            blank_id=model.blank_id,
-            sigma=0.0,
-            fastemit_lambda=0.0,
-            hat=model.hat,
+
+    @jax.jit
+    def single_step(
+        p: PyTree,
+        ema: PyTree,
+        ost: optax.OptState,
+        x: Array,
+        xl: Array,
+        y: Array,
+        yl: Array,
+        r: PRNGKeyArray,
+        st: Array,
+    ) -> tuple[PyTree, PyTree, optax.OptState, Array, Array]:
+        loss, grads = _loss_and_grads(p, x, xl, y, yl, r)
+        return _apply(p, ema, ost, grads, loss, st)
+
+    tb = TensorBoardLogger(workdir / "tb" if cfg.tensorboard else None)
+
+    def _run_eval(epoch: int, step: int) -> None:
+        nonlocal best_wer
+        cer, wer, fps = _eval_split(
+            model, ema_params, tokenizer, dev_feats, dev_refs
         )
-        return jnp.mean(per_ex_loss)
+        tb.add_scalar("eval/dev_cer_pct", cer, step)
+        tb.add_scalar("eval/dev_wer_pct", wer, step)
+        tb.add_scalar("eval/frames_per_step", fps, step)
+        extra_s = ""
+        if extra_dev is not None and cfg.extra_dev_split:
+            ecer, ewer, _ = _eval_split(
+                model, ema_params, tokenizer, extra_dev[0], extra_dev[1]
+            )
+            tag = cfg.extra_dev_split.replace("-", "_")
+            tb.add_scalar(f"eval/{tag}_cer_pct", ecer, step)
+            tb.add_scalar(f"eval/{tag}_wer_pct", ewer, step)
+            extra_s = (
+                f" | {cfg.extra_dev_split} CER={ecer:5.2f}% WER={ewer:5.2f}%"
+            )
+        mark = ""
+        if wer < best_wer:
+            best_wer = wer
+            save_params(workdir / "best.msgpack", ema_params)
+            mark = " *BEST*"
+        tb.flush()
+        print(
+            f"[EVAL ep={epoch} upd={step}/{total_updates}] "
+            f"dev CER={cer:5.2f}% WER={wer:5.2f}% fps={fps:.2f}{extra_s}{mark}",
+            flush=True,
+        )
 
-    return train_step, eval_loss_step
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Train tiny TDT ASR model on AN4"
-    )
-    parser.add_argument("--data-dir", type=str, default="data")
-    parser.add_argument("--save-dir", type=str, default="checkpoints")
-    parser.add_argument("--epochs", type=int, default=120)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--lr", type=float, default=1.5e-3)
-    parser.add_argument("--weight-decay", type=float, default=1e-2)
-    parser.add_argument("--warmup-ratio", type=float, default=0.08)
-    parser.add_argument("--ema-decay", type=float, default=0.995)
-    parser.add_argument("--sigma", type=float, default=0.02)
-    parser.add_argument("--fastemit-lambda", type=float, default=0.0)
-    parser.add_argument(
-        "--durations", type=int, nargs="+", default=[0, 1, 2, 3, 4]
-    )
-    parser.add_argument("--d-model", type=int, default=192)
-    parser.add_argument("--num-heads", type=int, default=4)
-    parser.add_argument("--num-layers", type=int, default=6)
-    parser.add_argument("--d-ff", type=int, default=768)
-    parser.add_argument("--conv-channels", type=int, default=64)
-    parser.add_argument("--causal", action="store_true", default=False)
-    parser.add_argument("--left-context", type=int, default=None)
-    parser.add_argument("--right-context", type=int, default=None)
-    parser.add_argument("--pred-embed-dim", type=int, default=64)
-    parser.add_argument("--pred-context-size", type=int, default=2)
-    parser.add_argument("--joint-dim", type=int, default=256)
-    parser.add_argument(
-        "--hat", action=argparse.BooleanOptionalAction, default=False
-    )
-    parser.add_argument("--dropout", type=float, default=0.15)
-    parser.add_argument("--freq-mask", type=int, default=15)
-    parser.add_argument("--time-mask", type=int, default=30)
-    parser.add_argument("--val-speakers", type=int, default=5)
-    parser.add_argument("--eval-every", type=int, default=10)
-    parser.add_argument("--beam-size", type=int, default=8)
-    parser.add_argument("--seed", type=int, default=42)
-    return parser.parse_args()
-
-
-def main() -> None:
-    args = parse_args()
-    print(f"JAX devices: {jax.devices()}", flush=True)
-
-    feature_cfg = FeatureConfig()
-    tokenizer = CharTokenizer()
-    feature_extractor = LogMelFeatureExtractor(feature_cfg)
-    waveform_augment = SpeedPerturbAugment(factors=(0.9, 1.0, 1.1))
-    feature_augment = SpecAugment(
-        freq_mask_param=args.freq_mask,
-        num_freq_masks=2,
-        time_mask_param=args.time_mask,
-        num_time_masks=2,
-        max_time_mask_ratio=0.15,
-    )
-
-    t0 = time.time()
-    train_utts, val_utts, test_utts, tokenizer = load_an4_datasets(
-        data_dir=args.data_dir,
-        tokenizer=tokenizer,
-        feature_extractor=feature_extractor,
-        waveform_augment=waveform_augment,
-        val_speakers=args.val_speakers,
-        seed=args.seed,
-    )
-    print(
-        f"Loaded AN4 in {time.time() - t0:.1f}s | "
-        f"train={len(train_utts)} (3x speed-perturbed), val={len(val_utts)}, test={len(test_utts)}, "
-        f"vocab={tokenizer.vocab_size}",
-        flush=True,
-    )
-
-    train_loader = GrainDataLoader(
-        train_utts,
-        batch_size=args.batch_size,
-        shuffle=True,
-        drop_last=True,
-        seed=args.seed,
-        pad_token_id=tokenizer.blank_id,
-    )
-    val_loader = GrainDataLoader(
-        val_utts,
-        batch_size=args.batch_size,
-        shuffle=False,
-        drop_last=False,
-        seed=args.seed,
-        pad_token_id=tokenizer.blank_id,
-    )
-
-    model_cfg = TDTConfig(
-        vocab_size=tokenizer.vocab_size,
-        blank_id=tokenizer.blank_id,
-        durations=tuple(args.durations),
-        d_model=args.d_model,
-        num_heads=args.num_heads,
-        num_layers=args.num_layers,
-        d_ff=args.d_ff,
-        conv_channels=args.conv_channels,
-        encoder_dropout=args.dropout,
-        causal=args.causal,
-        left_context=args.left_context,
-        right_context=args.right_context,
-        pred_embed_dim=args.pred_embed_dim,
-        pred_context_size=args.pred_context_size,
-        joint_dim=args.joint_dim,
-        joint_dropout=args.dropout,
-        hat=args.hat,
-    )
-    model = build_tdt_model(model_cfg)
-
-    rng = jax.random.PRNGKey(args.seed)
-    rng, init_rng = jax.random.split(rng)
-    dummy_feats = jnp.zeros(
-        (2, 64, feature_extractor.feature_dim), dtype=jnp.float32
-    )
-    dummy_lens = jnp.array([64, 48], dtype=jnp.int32)
-    dummy_targets = jnp.ones((2, 8), dtype=jnp.int32)
-    params = model.init(
-        init_rng, dummy_feats, dummy_lens, dummy_targets, deterministic=True
-    )["params"]
-    ema_params = jax.tree_util.tree_map(jnp.copy, params)
-
-    n_params = count_parameters(params)
-    pred_params = count_parameters(params["predictor"])
-    print(
-        f"Model parameters: total={n_params:,} ({n_params / 1e6:.2f}M), "
-        f"stateless predictor={pred_params:,}",
-        flush=True,
-    )
-
-    steps_per_epoch = len(train_loader)
-    total_steps = args.epochs * steps_per_epoch
-    warmup_steps = max(1, int(total_steps * args.warmup_ratio))
-
-    schedule = optax.warmup_cosine_decay_schedule(
-        init_value=1e-6,
-        peak_value=args.lr,
-        warmup_steps=warmup_steps,
-        decay_steps=total_steps,
-        end_value=1e-5,
-    )
-    optimizer = optax.chain(
-        optax.clip_by_global_norm(5.0),
-        optax.adamw(
-            learning_rate=schedule,
-            b1=0.9,
-            b2=0.98,
-            eps=1e-8,
-            weight_decay=args.weight_decay,
-        ),
-    )
-    opt_state = optimizer.init(params)
-
-    train_step, eval_loss_step = build_train_and_eval_steps(
-        model=model,
-        optimizer=optimizer,
-        feature_augment=feature_augment,
-        sigma=args.sigma,
-        fastemit_lambda=args.fastemit_lambda,
-        ema_decay=args.ema_decay,
-    )
-
-    save_dir = Path(args.save_dir)
-    save_dir.mkdir(parents=True, exist_ok=True)
-
-    val_feats = [u.feats for u in val_utts]
-    val_refs = [u.text for u in val_utts]
-
-    best_val_cer = float("inf")
-    global_step = 0
-
-    for epoch in range(1, args.epochs + 1):
-        ep_t0 = time.time()
-        train_losses = []
-        grad_norms = []
+    for epoch in range(start_epoch, max_epochs + 1):
+        t0 = time.time()
+        acc_loss, acc_grads = init_acc(params)
+        acc_n = 0
+        pending_l: list[Array] = []
+        pending_g: list[Array] = []
+        losses: list[float] = []
 
         for batch in train_loader:
             rng, step_rng = jax.random.split(rng)
-            params, ema_params, opt_state, loss, gnorm = train_step(
-                params,
-                ema_params,
-                opt_state,
+            b_in = (
                 jnp.asarray(batch.feats),
                 jnp.asarray(batch.feat_lengths),
                 jnp.asarray(batch.targets),
                 jnp.asarray(batch.target_lengths),
-                step_rng,
-                jnp.int32(global_step),
             )
-            train_losses.append(float(loss))
-            grad_norms.append(float(gnorm))
-            global_step += 1
+            if cfg.grad_accum == 1:
+                params, ema_params, opt_state, loss_a, gnorm_a = single_step(
+                    params,
+                    ema_params,
+                    opt_state,
+                    *b_in,
+                    step_rng,
+                    jnp.int32(global_update),
+                )
+            else:
+                acc_loss, acc_grads = acc_step(
+                    acc_loss, acc_grads, params, *b_in, step_rng
+                )
+                acc_n += 1
+                if acc_n < cfg.grad_accum:
+                    continue
+                params, ema_params, opt_state, loss_a, gnorm_a = apply_acc(
+                    params,
+                    ema_params,
+                    opt_state,
+                    acc_loss,
+                    acc_grads,
+                    jnp.int32(global_update),
+                )
+                acc_loss, acc_grads = init_acc(params)
+                acc_n = 0
 
-        mean_train_loss = float(np.mean(train_losses))
-        mean_gnorm = float(np.mean(grad_norms))
-        cur_lr = float(np.asarray(schedule(global_step)))
-        ep_sec = time.time() - ep_t0
+            pending_l.append(loss_a)
+            pending_g.append(gnorm_a)
+            global_update += 1
 
-        should_eval = (
-            (epoch % args.eval_every == 0)
-            or (epoch == args.epochs)
-            or (epoch == 1)
+            need_tb = tb.enabled and (global_update % cfg.tb_log_every == 0)
+            need_log = global_update % 200 == 0
+            need_eval = cfg.eval_every_updates > 0 and (
+                global_update % cfg.eval_every_updates == 0
+            )
+            reached = global_update >= total_updates
+            if not (need_tb or need_log or need_eval or reached):
+                continue
+
+            vl = [float(x) for x in jax.device_get(pending_l)]
+            vg = [float(x) for x in jax.device_get(pending_g)]
+            losses.extend(vl)
+            pending_l.clear()
+            pending_g.clear()
+            lr_val = float(np.asarray(schedule(global_update)))
+            if need_tb:
+                tb.log_train_step(global_update, vl[-1], vg[-1], lr_val)
+                tb.flush()
+            if need_log or reached:
+                print(
+                    f"  [ep={epoch} upd={global_update}/{total_updates} {time.time() - t0:5.1f}s] "
+                    f"lr={lr_val:.2e} loss={float(np.mean(losses[-200:])):6.2f} gnorm={vg[-1]:5.2f}",
+                    flush=True,
+                )
+            if need_eval:
+                _run_eval(epoch, global_update)
+                save_train_state(
+                    state_path,
+                    params,
+                    ema_params,
+                    opt_state,
+                    rng,
+                    epoch - 1,
+                    global_update,
+                    best_wer,
+                )
+            if reached:
+                break
+
+        if cfg.eval_every > 0 and (
+            epoch % cfg.eval_every == 0 or global_update >= total_updates
+        ):
+            _run_eval(epoch, global_update)
+        save_params(workdir / "last.msgpack", ema_params)
+        save_train_state(
+            state_path,
+            params,
+            ema_params,
+            opt_state,
+            rng,
+            epoch,
+            global_update,
+            best_wer,
         )
-        if should_eval:
-            val_losses = []
-            for vbatch in val_loader:
-                vloss = eval_loss_step(
-                    ema_params,
-                    jnp.asarray(vbatch.feats),
-                    jnp.asarray(vbatch.feat_lengths),
-                    jnp.asarray(vbatch.targets),
-                    jnp.asarray(vbatch.target_lengths),
-                )
-                val_losses.append(float(vloss))
-            mean_val_loss = float(np.mean(val_losses))
+        if global_update >= total_updates:
+            break
 
-            pred_ids, gstats = decode_dataset(
-                model,
+    best_path = workdir / "best.msgpack"
+    best_params = (
+        load_params(best_path, ema_params) if best_path.exists() else ema_params
+    )
+    for sp_name, tf, tr in test_sets:
+        g_cer, g_wer, g_fps = _eval_split(
+            model, best_params, tokenizer, tf, tr, mode="greedy"
+        )
+        b_cer, b_wer, _ = _eval_split(
+            model,
+            best_params,
+            tokenizer,
+            tf,
+            tr,
+            mode="beam",
+            beam_size=cfg.beam_size,
+        )
+        print(
+            f"[TEST {sp_name}] Greedy CER={g_cer:.2f}% WER={g_wer:.2f}% fps={g_fps:.2f} | "
+            f"Beam-{cfg.beam_size} CER={b_cer:.2f}% WER={b_wer:.2f}%",
+            flush=True,
+        )
+
+    if cfg.export_on_finish:
+        out_dir = export_stablehlo(
+            model,
+            best_params,
+            workdir / "saved_model",
+            feat_dim=extractor.feature_dim,
+            beam_size=cfg.beam_size,
+            spm_model_path=spm_path,
+        )
+        print(f"Exported StableHLO SavedModel -> {out_dir}", flush=True)
+    tb.close()
+
+
+def _train_bestrq(cfg: BestRQExperiment, resume: bool) -> None:
+    workdir = Path(cfg.workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    extractor = LogMelFeatureExtractor(cfg.feature_config)
+    records = load_librispeech_splits(
+        cfg.train_splits, cfg.data_dir, cfg.max_duration_sec
+    )
+    loader = GrainLibriSpeechDataLoader(
+        records,
+        tokenizer=_NoOpTokenizer(),
+        feature_extractor=extractor,
+        batch_size=cfg.batch_size,
+        shuffle=True,
+        bucket_sort=cfg.bucket_sort,
+        drop_last=True,
+        speed_factors=cfg.speed_factors,
+        seed=cfg.seed,
+        time_buckets=cfg.time_buckets,
+        target_buckets=(4,),
+        read_threads=cfg.read_threads,
+    )
+    model = BestRQModel(
+        encoder=cfg.encoder,
+        num_codebooks=cfg.bestrq.num_codebooks,
+        codebook_size=cfg.bestrq.codebook_size,
+    )
+    rng = jax.random.PRNGKey(cfg.seed)
+    rng, q_rng, init_rng = jax.random.split(rng, 3)
+    quantizer = RandomProjectionQuantizer.create(
+        q_rng,
+        input_dim=cfg.bestrq.subsampling_factor * cfg.bestrq.input_feat_dim,
+        codebook_dim=cfg.bestrq.codebook_dim,
+        codebook_size=cfg.bestrq.codebook_size,
+        num_codebooks=cfg.bestrq.num_codebooks,
+    )
+    params = model.init(
+        init_rng,
+        jnp.zeros((2, 64, extractor.feature_dim), jnp.float32),
+        jnp.array([64, 48], jnp.int32),
+        deterministic=True,
+    )["params"]
+    ema_params = params
+    optimizer, schedule = build_optimizer(cfg.optimizer, cfg.max_updates)
+    opt_state = optimizer.init(params)
+    print(
+        f"BEST-RQ params={count_parameters(params):,} | updates={cfg.max_updates:,}",
+        flush=True,
+    )
+
+    epoch, global_update, best_loss = 1, 0, float("inf")
+    state_path = workdir / "train_state.msgpack"
+    if resume and state_path.exists():
+        params, ema_params, opt_state, rng, epoch, global_update, best_loss = (
+            load_train_state(state_path, params, ema_params, opt_state, rng)
+        )
+        print(f"Resumed BEST-RQ from update={global_update}")
+
+    def _metrics_and_grads(
+        p: PyTree, feats: Array, feat_lens: Array, step_rng: PRNGKeyArray
+    ) -> tuple[tuple[Array, Array], PyTree]:
+        m_rng, d_rng = jax.random.split(step_rng)
+        targets = quantizer.quantize(
+            feats, stride=cfg.bestrq.subsampling_factor, causal=cfg.causal
+        )
+        masked_f, masked_sub = apply_bestrq_mask(
+            feats,
+            feat_lens,
+            m_rng,
+            mask_prob=cfg.bestrq.mask_prob,
+            mask_length=cfg.bestrq.mask_length,
+            noise_std=cfg.bestrq.noise_std,
+            stride=cfg.bestrq.subsampling_factor,
+            causal=cfg.causal,
+        )
+
+        def _loss(pp: PyTree) -> tuple[Float[Array, ""], Float[Array, ""]]:
+            logits, _ = cast(
+                tuple[Array, Array],
+                model.apply(
+                    {"params": pp},
+                    masked_f,
+                    feat_lens,
+                    deterministic=False,
+                    rngs={"dropout": d_rng},
+                ),
+            )
+            loss, acc, _ = bestrq_loss(logits, targets, masked_sub)
+            return loss, acc
+
+        (loss, acc), grads = jax.value_and_grad(_loss, has_aux=True)(p)
+        return (loss, acc), grads
+
+    @jax.jit
+    def init_acc(p: PyTree) -> tuple[tuple[Array, Array], PyTree]:
+        return (jnp.float32(0.0), jnp.float32(0.0)), jax.tree_util.tree_map(
+            jnp.zeros_like, p
+        )
+
+    @jax.jit
+    def acc_step(
+        am: tuple[Array, Array],
+        ag: PyTree,
+        p: PyTree,
+        x: Array,
+        xl: Array,
+        r: PRNGKeyArray,
+    ) -> tuple[tuple[Array, Array], PyTree]:
+        (loss, acc), grads = _metrics_and_grads(p, x, xl, r)
+        return (am[0] + loss, am[1] + acc), jax.tree_util.tree_map(
+            jnp.add, ag, grads
+        )
+
+    @jax.jit
+    def apply_acc(
+        p: PyTree,
+        ema: PyTree,
+        ost: optax.OptState,
+        am: tuple[Array, Array],
+        ag: PyTree,
+        st: Array,
+    ) -> tuple[PyTree, PyTree, optax.OptState, Array, Array, Array]:
+        inv = jnp.float32(1.0 / float(cfg.grad_accum))
+        grads = jax.tree_util.tree_map(lambda g: g * inv, ag)
+        gnorm = optax.global_norm(grads)
+        updates, new_ost = optimizer.update(grads, ost, p)
+        new_p = optax.apply_updates(p, updates)
+        return (
+            new_p,
+            update_ema(ema, new_p, st, cfg.ema_decay),
+            new_ost,
+            am[0] * inv,
+            am[1] * inv,
+            gnorm,
+        )
+
+    tb = TensorBoardLogger(workdir / "tb" if cfg.tensorboard else None)
+    t0 = time.time()
+    while global_update < cfg.max_updates:
+        acc_m, acc_g = init_acc(params)
+        acc_n = 0
+        for batch in loader:
+            rng, step_rng = jax.random.split(rng)
+            acc_m, acc_g = acc_step(
+                acc_m,
+                acc_g,
+                params,
+                jnp.asarray(batch.feats),
+                jnp.asarray(batch.feat_lengths),
+                step_rng,
+            )
+            acc_n += 1
+            if acc_n < cfg.grad_accum:
+                continue
+            params, ema_params, opt_state, loss_a, acc_a, gnorm_a = apply_acc(
+                params,
                 ema_params,
-                val_feats,
-                mode="greedy",
-                max_symbols_per_step=5,
+                opt_state,
+                acc_m,
+                acc_g,
+                jnp.int32(global_update),
             )
-            val_hyps = [tokenizer.decode(ids) for ids in pred_ids]
-            val_cer = compute_cer(val_refs, val_hyps).error_rate * 100.0
-            val_wer = compute_wer(val_refs, val_hyps).error_rate * 100.0
-            fps = gstats.get("frames_per_step", 0.0)
+            acc_m, acc_g = init_acc(params)
+            acc_n = 0
+            global_update += 1
 
-            improved = ""
-            if val_cer < best_val_cer:
-                best_val_cer = val_cer
-                save_checkpoint(
-                    save_dir / "best.msgpack",
+            if (
+                global_update % cfg.tb_log_every == 0
+                or global_update % 200 == 0
+                or global_update >= cfg.max_updates
+            ):
+                lv, av, gv = (float(loss_a), float(acc_a), float(gnorm_a))
+                lr_v = float(np.asarray(schedule(global_update)))
+                tb.log_train_step(global_update, lv, gv, lr_v)
+                tb.add_scalar("train/masked_acc", av, global_update)
+                if global_update % 200 == 0 or global_update >= cfg.max_updates:
+                    print(
+                        f"  [BEST-RQ upd={global_update}/{cfg.max_updates} {time.time() - t0:6.1f}s] "
+                        f"lr={lr_v:.2e} loss={lv:.4f} acc={av * 100:.2f}% gnorm={gv:.2f}",
+                        flush=True,
+                    )
+                    best_loss = min(best_loss, lv)
+            if (
+                global_update % cfg.save_every_updates == 0
+                or global_update >= cfg.max_updates
+            ):
+                enc_p = cast(dict[str, Any], ema_params)["encoder"]
+                save_params(workdir / "encoder.msgpack", enc_p)
+                save_train_state(
+                    state_path,
+                    params,
                     ema_params,
-                    model_cfg,
-                    feature_cfg,
-                    {
-                        "epoch": epoch,
-                        "global_step": global_step,
-                        "val_loss": mean_val_loss,
-                        "val_greedy_cer": val_cer,
-                        "val_greedy_wer": val_wer,
-                    },
+                    opt_state,
+                    rng,
+                    epoch,
+                    global_update,
+                    best_loss,
                 )
-                improved = " *BEST*"
+            if global_update >= cfg.max_updates:
+                break
+        epoch += 1
+    tb.close()
 
-            print(
-                f"Epoch {epoch:3d}/{args.epochs} ({ep_sec:4.1f}s) | "
-                f"lr={cur_lr:.2e} | train_loss={mean_train_loss:6.2f} | "
-                f"gnorm={mean_gnorm:5.2f} | val_loss={mean_val_loss:6.2f} | "
-                f"val_CER={val_cer:5.2f}% | val_WER={val_wer:5.2f}% | "
-                f"frames/step={fps:.2f}{improved}",
-                flush=True,
-            )
-        else:
-            print(
-                f"Epoch {epoch:3d}/{args.epochs} ({ep_sec:4.1f}s) | "
-                f"lr={cur_lr:.2e} | train_loss={mean_train_loss:6.2f} | "
-                f"gnorm={mean_gnorm:5.2f}",
-                flush=True,
-            )
 
-    save_checkpoint(
-        save_dir / "last_ema.msgpack",
-        ema_params,
-        model_cfg,
-        feature_cfg,
-        {
-            "epoch": args.epochs,
-            "global_step": global_step,
-            "best_val_cer": best_val_cer,
-        },
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Run a Python experiment config."
     )
+    parser.add_argument("config", type=str, help="Path to config .py file.")
+    parser.add_argument("--resume", action="store_true", default=False)
+    args = parser.parse_args()
 
-    best_path = save_dir / "best.msgpack"
-    with open(best_path, "rb") as f:
-        best_params = serialization.from_bytes(params, f.read())
-
-    test_feats = [u.feats for u in test_utts]
-    test_refs = [u.text for u in test_utts]
-
-    t_g = time.time()
-    greedy_ids, greedy_stats = decode_dataset(
-        model, best_params, test_feats, mode="greedy", max_symbols_per_step=5
-    )
-    greedy_hyps = [tokenizer.decode(ids) for ids in greedy_ids]
-    greedy_cer = compute_cer(test_refs, greedy_hyps)
-    greedy_wer = compute_wer(test_refs, greedy_hyps)
-    print(
-        f"\n[AN4 Test - TDT Greedy ({time.time() - t_g:.1f}s)] "
-        f"CER={greedy_cer.error_rate * 100:.2f}% ({greedy_cer.edits}/{greedy_cer.reference_length}) | "
-        f"WER={greedy_wer.error_rate * 100:.2f}% | "
-        f"frames/step={greedy_stats.get('frames_per_step', 0.0):.2f}",
-        flush=True,
-    )
-
-    t_b = time.time()
-    beam_ids, _ = decode_dataset(
-        model,
-        best_params,
-        test_feats,
-        mode="beam",
-        beam_size=args.beam_size,
-        max_symbols_per_step=5,
-    )
-    beam_hyps = [tokenizer.decode(ids) for ids in beam_ids]
-    beam_cer = compute_cer(test_refs, beam_hyps)
-    beam_wer = compute_wer(test_refs, beam_hyps)
-    print(
-        f"[AN4 Test - TDT Beam (beam_size={args.beam_size}, {time.time() - t_b:.1f}s)] "
-        f"CER={beam_cer.error_rate * 100:.2f}% ({beam_cer.edits}/{beam_cer.reference_length}) | "
-        f"WER={beam_wer.error_rate * 100:.2f}%",
-        flush=True,
-    )
-
-    print("\nSample AN4 Test Predictions (Beam Search):")
-    for i in range(min(10, len(test_refs))):
-        print(f"  REF: {test_refs[i]}")
-        print(f"  HYP: {beam_hyps[i]}")
+    cfg = load_config(args.config)
+    configure_jax(cfg.xla_cache_dir)
+    print(f"JAX devices: {jax.devices()} | config: {args.config}", flush=True)
+    if isinstance(cfg, TDTExperiment):
+        _train_tdt(cfg, resume=args.resume)
+    else:
+        _train_bestrq(cfg, resume=args.resume)
 
 
 if __name__ == "__main__":

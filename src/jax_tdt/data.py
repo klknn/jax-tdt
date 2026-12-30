@@ -309,49 +309,6 @@ def collate_utterances(
     )
 
 
-def iterate_batches(
-    utterances: Sequence[Utterance],
-    batch_size: int,
-    rng: np.random.Generator | None = None,
-    shuffle: bool = True,
-    bucket_sort: bool = True,
-    drop_last: bool = False,
-    pad_token_id: int = 0,
-) -> Iterator[Batch]:
-    """Yield padded mini-batches with optional length-bucketed shuffling."""
-    indices = np.arange(len(utterances))
-    if shuffle and rng is not None:
-        if bucket_sort:
-            lengths = np.array(
-                [u.feats.shape[0] for u in utterances], dtype=np.float32
-            )
-            noisy_lengths = lengths + rng.uniform(
-                -15.0, 15.0, size=len(lengths)
-            )
-            indices = np.argsort(noisy_lengths)
-            batches_idx = [
-                indices[i : i + batch_size]
-                for i in range(0, len(indices), batch_size)
-                if (not drop_last)
-                or (len(indices[i : i + batch_size]) == batch_size)
-            ]
-            batch_order = rng.permutation(len(batches_idx))
-            for b_i in batch_order:
-                yield collate_utterances(
-                    [utterances[int(idx)] for idx in batches_idx[int(b_i)]],
-                    pad_token_id=pad_token_id,
-                )
-            return
-        rng.shuffle(indices)
-
-    for i in range(0, len(indices), batch_size):
-        chunk_idx = indices[i : i + batch_size]
-        if drop_last and len(chunk_idx) < batch_size:
-            continue
-        chunk = [utterances[int(idx)] for idx in chunk_idx]
-        yield collate_utterances(chunk, pad_token_id=pad_token_id)
-
-
 class UtteranceDataSource(pygrain.RandomAccessDataSource):
     """pygrain RandomAccessDataSource wrapping a sequence of utterances."""
 

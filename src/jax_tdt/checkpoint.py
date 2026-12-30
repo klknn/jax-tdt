@@ -1,37 +1,14 @@
-"""Checkpoint and training-state serialization utilities for TDT models."""
+"""Atomic msgpack weight and training-state serialization (zero JSON configs)."""
 
 from __future__ import annotations
 
-import dataclasses
-from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
 from typing import Any
 
 import flax.serialization as serialization
-import jax
 import jax.numpy as jnp
 from jaxtyping import PRNGKeyArray, PyTree
-
-from jax_tdt.data import CharTokenizer
-from jax_tdt.features import FeatureConfig
-from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
-from jax_tdt.protocols import Tokenizer
-from jax_tdt.tokenizer import SentencePieceTokenizer
-
-
-@dataclass(frozen=True)
-class LoadedCheckpoint:
-    """Deserialized TDT model, parameters, configs, tokenizer, and metadata."""
-
-    model: TDTModel
-    model_config: TDTConfig
-    feature_config: FeatureConfig
-    params: PyTree
-    tokenizer: Tokenizer
-    spm_model_path: Path | None
-    metadata: dict[str, Any]
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -42,106 +19,18 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     os.replace(tmp_path, path)
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(path.name + ".tmp")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-    os.replace(tmp_path, path)
+def save_params(path: str | os.PathLike[str], params: PyTree) -> None:
+    """Atomically serialize a parameter PyTree to a `.msgpack` file."""
+    _atomic_write_bytes(Path(path), serialization.to_bytes(params))
 
 
-def save_checkpoint(
+def load_params(
     path: str | os.PathLike[str],
-    params: PyTree,
-    model_config: TDTConfig,
-    feature_config: FeatureConfig,
-    metadata: dict[str, Any],
-    spm_model_path: str | os.PathLike[str] | None = None,
-) -> None:
-    """Atomically save model parameters (.msgpack) and config/metadata (.json)."""
-    ckpt_path = Path(path)
-    _atomic_write_bytes(ckpt_path, serialization.to_bytes(params))
-
-    payload: dict[str, Any] = {
-        "model_config": dataclasses.asdict(model_config),
-        "feature_config": dataclasses.asdict(feature_config),
-        "metadata": metadata,
-    }
-    if spm_model_path is not None:
-        payload["spm_model"] = str(spm_model_path)
-
-    _atomic_write_json(ckpt_path.with_suffix(".json"), payload)
-
-
-def _resolve_tokenizer(
-    ckpt_path: Path,
-    meta: dict[str, Any],
-    spm_model_override: str | os.PathLike[str] | None = None,
-) -> tuple[Tokenizer, Path | None]:
-    if spm_model_override is not None:
-        spm_path = Path(spm_model_override)
-        return SentencePieceTokenizer(spm_path), spm_path
-
-    raw_spm = meta.get("spm_model")
-    if raw_spm is not None:
-        candidate = Path(str(raw_spm))
-        if not candidate.exists():
-            sibling = ckpt_path.parent / candidate.name
-            if sibling.exists():
-                candidate = sibling
-        return SentencePieceTokenizer(candidate), candidate
-
-    return CharTokenizer(), None
-
-
-def load_checkpoint(
-    path: str | os.PathLike[str],
-    spm_model_override: str | os.PathLike[str] | None = None,
-) -> LoadedCheckpoint:
-    """Load a saved TDT model checkpoint, configs, and matching tokenizer."""
-    ckpt_path = Path(path)
-    meta_path = ckpt_path.with_suffix(".json")
-    with open(meta_path, encoding="utf-8") as f:
-        meta = json.load(f)
-
-    mcfg_dict = dict(meta["model_config"])
-    mcfg_dict["durations"] = tuple(int(d) for d in mcfg_dict["durations"])
-    model_cfg = TDTConfig(**mcfg_dict)
-    feature_cfg = FeatureConfig(**meta["feature_config"])
-
-    tokenizer, spm_path = _resolve_tokenizer(
-        ckpt_path, meta, spm_model_override=spm_model_override
-    )
-    if tokenizer.vocab_size != model_cfg.vocab_size:
-        raise ValueError(
-            f"Tokenizer vocab_size={tokenizer.vocab_size} does not match "
-            f"checkpoint vocab_size={model_cfg.vocab_size}"
-        )
-
-    model = build_tdt_model(model_cfg)
-    dummy_feats = jnp.zeros((1, 32, feature_cfg.n_mels), dtype=jnp.float32)
-    dummy_lens = jnp.array([32], dtype=jnp.int32)
-    dummy_targets = jnp.ones((1, 4), dtype=jnp.int32)
-    init_params = model.init(
-        jax.random.PRNGKey(0),
-        dummy_feats,
-        dummy_lens,
-        dummy_targets,
-        deterministic=True,
-    )["params"]
-
-    with open(ckpt_path, "rb") as f:
-        params = serialization.from_bytes(init_params, f.read())
-
-    return LoadedCheckpoint(
-        model=model,
-        model_config=model_cfg,
-        feature_config=feature_cfg,
-        params=params,
-        tokenizer=tokenizer,
-        spm_model_path=spm_path,
-        metadata=dict(meta.get("metadata", {})),
-    )
+    params_template: PyTree,
+) -> PyTree:
+    """Deserialize a `.msgpack` parameter PyTree matching `params_template`."""
+    with open(path, "rb") as f:
+        return serialization.from_bytes(params_template, f.read())
 
 
 def save_train_state(
@@ -153,26 +42,18 @@ def save_train_state(
     epoch: int,
     global_update: int,
     best_metric: float,
-    extra: dict[str, Any] | None = None,
 ) -> None:
-    """Atomically save full resumable training state (params, EMA, optimizer, RNG)."""
-    state_path = Path(path)
+    """Atomically save full resumable training state into a single `.msgpack`."""
     state_tree = {
         "params": params,
         "ema_params": ema_params,
         "opt_state": opt_state,
         "rng": rng,
+        "epoch": jnp.int32(epoch),
+        "global_update": jnp.int32(global_update),
+        "best_metric": jnp.float32(best_metric),
     }
-    _atomic_write_bytes(state_path, serialization.to_bytes(state_tree))
-
-    meta: dict[str, Any] = {
-        "epoch": int(epoch),
-        "global_update": int(global_update),
-        "best_metric": float(best_metric),
-    }
-    if extra is not None:
-        meta.update(extra)
-    _atomic_write_json(state_path.with_suffix(".json"), meta)
+    _atomic_write_bytes(Path(path), serialization.to_bytes(state_tree))
 
 
 def load_train_state(
@@ -181,24 +62,25 @@ def load_train_state(
     ema_params_template: PyTree,
     opt_state_template: Any,
     rng_template: PRNGKeyArray,
-) -> tuple[PyTree, PyTree, Any, PRNGKeyArray, dict[str, Any]]:
+) -> tuple[PyTree, PyTree, Any, PRNGKeyArray, int, int, float]:
     """Restore full resumable training state saved by `save_train_state`."""
-    state_path = Path(path)
     template = {
         "params": params_template,
         "ema_params": ema_params_template,
         "opt_state": opt_state_template,
         "rng": rng_template,
+        "epoch": jnp.int32(0),
+        "global_update": jnp.int32(0),
+        "best_metric": jnp.float32(0.0),
     }
-    with open(state_path, "rb") as f:
+    with open(path, "rb") as f:
         restored = serialization.from_bytes(template, f.read())
-    with open(state_path.with_suffix(".json"), encoding="utf-8") as f:
-        meta = json.load(f)
-
     return (
         restored["params"],
         restored["ema_params"],
         restored["opt_state"],
         restored["rng"],
-        dict(meta),
+        int(restored["epoch"]),
+        int(restored["global_update"]),
+        float(restored["best_metric"]),
     )

@@ -8,7 +8,9 @@ import numpy as np
 import optax
 import pytest
 
-from jax_tdt.model import TDTConfig, build_tdt_model
+from jax_tdt.encoder import build_conformer_encoder
+from jax_tdt.joiner import TDTJoiner
+from jax_tdt.model import TDTModel
 from jax_tdt.optim import (
     OptimConfig,
     build_lr_schedule,
@@ -16,6 +18,24 @@ from jax_tdt.optim import (
     make_muon_dimension_numbers,
     make_weight_decay_mask,
 )
+from jax_tdt.predictor import build_stateless_predictor
+
+
+def _tiny_conformer_tdt(scan_layers: bool) -> TDTModel:
+    return TDTModel(
+        encoder=build_conformer_encoder(
+            d_model=24,
+            num_heads=4,
+            num_layers=2,
+            d_ff=48,
+            conv_channels=12,
+            conv_kernel_size=3,
+            scan_layers=scan_layers,
+        ),
+        predictor=build_stateless_predictor(vocab_size=16, embed_dim=16),
+        joiner=TDTJoiner(vocab_size=16, num_durations=5, joint_dim=24),
+        durations=(0, 1, 2, 3, 4),
+    )
 
 
 @pytest.mark.parametrize("lr_schedule", ["cosine", "wsd", "inv_sqrt"])
@@ -68,20 +88,7 @@ def test_wsd_cooldown_variants(wsd_decay: str) -> None:
 
 @pytest.mark.parametrize("scan_layers", [False, True])
 def test_wd_mask_and_muon_routing(scan_layers: bool) -> None:
-    mcfg = TDTConfig(
-        vocab_size=16,
-        d_model=24,
-        num_heads=4,
-        num_layers=2,
-        d_ff=48,
-        conv_channels=12,
-        conv_kernel_size=3,
-        encoder_type="conformer",
-        scan_layers=scan_layers,
-        pred_embed_dim=16,
-        joint_dim=24,
-    )
-    model = build_tdt_model(mcfg)
+    model = _tiny_conformer_tdt(scan_layers)
     params = model.init(
         jax.random.PRNGKey(0),
         jnp.zeros((1, 16, 16), dtype=jnp.float32),
@@ -128,20 +135,7 @@ def test_all_optimizers_step_cleanly_on_tdt_model(
     momentum: float,
     scan_layers: bool,
 ) -> None:
-    mcfg = TDTConfig(
-        vocab_size=16,
-        d_model=24,
-        num_heads=4,
-        num_layers=2,
-        d_ff=48,
-        conv_channels=12,
-        conv_kernel_size=3,
-        encoder_type="conformer",
-        scan_layers=scan_layers,
-        pred_embed_dim=16,
-        joint_dim=24,
-    )
-    model = build_tdt_model(mcfg)
+    model = _tiny_conformer_tdt(scan_layers)
     params = model.init(
         jax.random.PRNGKey(1),
         jnp.zeros((1, 16, 16), dtype=jnp.float32),

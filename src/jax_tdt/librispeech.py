@@ -154,70 +154,6 @@ def parse_librispeech_split(
     ]
 
 
-class LibriSpeechDataSource(pygrain.RandomAccessDataSource):
-    """Lazy pygrain RandomAccessDataSource reading LibriSpeech FLAC audio on demand."""
-
-    def __init__(self, records: Sequence[LibriSpeechRecord]) -> None:
-        self._records = list(records)
-
-    def __len__(self) -> int:
-        return len(self._records)
-
-    def __getitem__(self, record_key: SupportsIndex) -> LibriSpeechRecord:
-        return self._records[int(record_key)]
-
-
-class _ExtractUtteranceTransform(pygrain.RandomMapTransform):
-    """pygrain RandomMapTransform: load FLAC, optional speed perturb, fbank, tokenize."""
-
-    def __init__(
-        self,
-        tokenizer: Tokenizer,
-        feature_extractor: FeatureExtractor,
-        speed_factors: tuple[float, ...] = (1.0,),
-    ) -> None:
-        self._tokenizer = tokenizer
-        self._extractor = feature_extractor
-        self._speed_factors = speed_factors
-
-    def random_map(  # type: ignore[override]
-        self,
-        element: LibriSpeechRecord,
-        rng: np.random.Generator,
-    ) -> Utterance:
-        wav, sr = sf.read(str(element.audio_path), dtype="float32")
-        if wav.ndim > 1:
-            wav = wav.mean(axis=-1)
-        if sr != self._extractor.sample_rate:
-            raise ValueError(
-                f"Expected {self._extractor.sample_rate}Hz audio, got {sr}Hz in {element.audio_path}"
-            )
-        if len(self._speed_factors) > 1:
-            factor = float(
-                self._speed_factors[
-                    int(rng.integers(0, len(self._speed_factors)))
-                ]
-            )
-            wav = speed_perturb(wav, factor)
-        elif (
-            len(self._speed_factors) == 1
-            and abs(self._speed_factors[0] - 1.0) > 1e-6
-        ):
-            wav = speed_perturb(wav, self._speed_factors[0])
-
-        feats = self._extractor(wav)
-        target_ids = np.array(
-            self._tokenizer.encode(element.text), dtype=np.int32
-        )
-        return Utterance(
-            utt_id=element.utt_id,
-            speaker=element.speaker,
-            text=element.text,
-            feats=feats,
-            target_ids=target_ids,
-        )
-
-
 class _ExtractedLibriSpeechSource(pygrain.RandomAccessDataSource):
     """Thread-safe pygrain data source performing FLAC decode + fbank inside ReadOptions threads.
 
@@ -296,12 +232,10 @@ class GrainLibriSpeechDataLoader:
         seed: int = 42,
         time_buckets: tuple[int, ...] = (512, 1024, 1536, 1920),
         target_buckets: tuple[int, ...] = (64, 128),
-        worker_count: int = 0,
         read_threads: int = 8,
         prefetch_buffer_size: int = 128,
     ) -> None:
         self._records = list(records)
-        self._source = LibriSpeechDataSource(self._records)
         self._tokenizer = tokenizer
         self._extractor = feature_extractor or LogMelFeatureExtractor(
             FeatureConfig()
@@ -315,7 +249,6 @@ class GrainLibriSpeechDataLoader:
         self._epoch = 0
         self._time_buckets = time_buckets
         self._target_buckets = target_buckets
-        self._worker_count = worker_count
         self._read_threads = read_threads
         self._prefetch_buffer_size = prefetch_buffer_size
 
@@ -370,44 +303,13 @@ class GrainLibriSpeechDataLoader:
             epoch_records = self._records
             sampler_shuffle = self._shuffle
 
-        if self._worker_count == 0:
-            epoch_source: pygrain.RandomAccessDataSource = (
-                _ExtractedLibriSpeechSource(
-                    epoch_records,
-                    tokenizer=self._tokenizer,
-                    feature_extractor=self._extractor,
-                    speed_factors=self._speed_factors,
-                    epoch_seed=epoch_seed,
-                )
-            )
-            ops: list[pygrain.Transformation | pygrain.Operation] = [
-                pygrain.Batch(
-                    batch_size=self._batch_size,
-                    drop_remainder=self._drop_last,
-                    batch_fn=_batch_fn,
-                ),
-            ]
-            read_opts = pygrain.ReadOptions(
-                num_threads=self._read_threads,
-                prefetch_buffer_size=self._prefetch_buffer_size,
-            )
-        else:
-            epoch_source = LibriSpeechDataSource(epoch_records)
-            extract_op = _ExtractUtteranceTransform(
-                tokenizer=self._tokenizer,
-                feature_extractor=self._extractor,
-                speed_factors=self._speed_factors,
-            )
-            ops = [
-                extract_op,
-                pygrain.Batch(
-                    batch_size=self._batch_size,
-                    drop_remainder=self._drop_last,
-                    batch_fn=_batch_fn,
-                ),
-            ]
-            read_opts = None
-
+        epoch_source = _ExtractedLibriSpeechSource(
+            epoch_records,
+            tokenizer=self._tokenizer,
+            feature_extractor=self._extractor,
+            speed_factors=self._speed_factors,
+            epoch_seed=epoch_seed,
+        )
         sampler = pygrain.IndexSampler(
             num_records=len(epoch_source),
             num_epochs=1,
@@ -418,8 +320,17 @@ class GrainLibriSpeechDataLoader:
         loader = pygrain.DataLoader(
             data_source=epoch_source,
             sampler=sampler,
-            operations=ops,
-            worker_count=self._worker_count,
-            read_options=read_opts,
+            operations=[
+                pygrain.Batch(
+                    batch_size=self._batch_size,
+                    drop_remainder=self._drop_last,
+                    batch_fn=_batch_fn,
+                ),
+            ],
+            worker_count=0,
+            read_options=pygrain.ReadOptions(
+                num_threads=self._read_threads,
+                prefetch_buffer_size=self._prefetch_buffer_size,
+            ),
         )
         return iter(loader)

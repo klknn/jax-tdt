@@ -1,11 +1,9 @@
-"""Shared training utilities for JAX/Optax scripts (EMA, XLA cache, logging)."""
+"""Shared training utilities for JAX/Optax runners (EMA, XLA cache, splits)."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-import json
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -52,13 +50,6 @@ def update_ema(
         ema_params,
         params,
     )
-
-
-def append_jsonl(path: Path, entry: Mapping[str, Any]) -> None:
-    """Append one JSON record to a JSONL file, creating parent dirs if needed."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(dict(entry)) + "\n")
 
 
 def load_librispeech_splits(

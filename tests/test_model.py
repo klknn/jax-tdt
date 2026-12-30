@@ -32,13 +32,14 @@ from jax_tdt.features import (
 from jax_tdt.joiner import TDTJoiner
 from jax_tdt.layers import build_attention_mask
 from jax_tdt.loss import tdt_loss
-from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
+from jax_tdt.model import TDTModel
 from jax_tdt.predictor import (
     LocalTransformerPredictionNetwork,
     LSTMPredictionNetwork,
     MultiHeadPosPooler,
     WindowedPredictionNetwork,
     build_stateless_predictor,
+    build_v2_embed_predictor,
 )
 from jax_tdt.protocols import (
     DataLoader,
@@ -52,35 +53,32 @@ from jax_tdt.protocols import (
 )
 
 
-def _tiny_config() -> TDTConfig:
-    return TDTConfig(
-        vocab_size=28,
-        blank_id=0,
+def _tiny_model() -> TDTModel:
+    return TDTModel(
+        encoder=build_transformer_encoder(
+            d_model=64,
+            num_heads=4,
+            num_layers=2,
+            d_ff=128,
+            conv_channels=32,
+            dropout_rate=0.1,
+        ),
+        predictor=build_stateless_predictor(
+            vocab_size=28, embed_dim=32, context_size=2
+        ),
+        joiner=TDTJoiner(
+            vocab_size=28, num_durations=5, joint_dim=64, dropout_rate=0.1
+        ),
         durations=(0, 1, 2, 3, 4),
-        d_model=64,
-        num_heads=4,
-        num_layers=2,
-        d_ff=128,
-        conv_channels=32,
-        encoder_dropout=0.1,
-        pred_embed_dim=32,
-        pred_context_size=2,
-        joint_dim=64,
-        joint_dropout=0.1,
     )
 
 
 def test_concrete_components_satisfy_protocols() -> None:
-    cfg = _tiny_config()
-    enc = build_transformer_encoder(
-        d_model=cfg.d_model, num_heads=cfg.num_heads, num_layers=1
-    )
+    enc = build_transformer_encoder(d_model=64, num_heads=4, num_layers=1)
     pred = build_stateless_predictor(
-        vocab_size=cfg.vocab_size, embed_dim=cfg.pred_embed_dim, context_size=2
+        vocab_size=28, embed_dim=32, context_size=2
     )
-    joiner = TDTJoiner(
-        vocab_size=cfg.vocab_size, num_durations=len(cfg.durations)
-    )
+    joiner = TDTJoiner(vocab_size=28, num_durations=5)
     tok = CharTokenizer()
     fe = LogMelFeatureExtractor(FeatureConfig())
     wav_aug = SpeedPerturbAugment()
@@ -115,8 +113,7 @@ def test_concrete_components_satisfy_protocols() -> None:
 
 
 def test_model_forward_shapes_and_stateless_predictor() -> None:
-    cfg = _tiny_config()
-    model = build_tdt_model(cfg)
+    model = _tiny_model()
     rng = jax.random.PRNGKey(0)
 
     feats = jnp.ones((2, 40, 80), dtype=jnp.float32)
@@ -141,14 +138,13 @@ def test_model_forward_shapes_and_stateless_predictor() -> None:
         ),
     )
 
-    assert tok_logits.shape == (2, 10, 5, cfg.vocab_size)
-    assert dur_logits.shape == (2, 10, 5, len(cfg.durations))
+    assert tok_logits.shape == (2, 10, 5, model.vocab_size)
+    assert dur_logits.shape == (2, 10, 5, len(model.durations))
     np.testing.assert_array_equal(np.asarray(enc_lens), np.array([10, 7]))
 
 
 def test_step_methods_match_full_forward() -> None:
-    cfg = _tiny_config()
-    model = build_tdt_model(cfg)
+    model = _tiny_model()
     rng = jax.random.PRNGKey(42)
 
     feats = jax.random.normal(rng, (2, 32, 80), dtype=jnp.float32)
@@ -395,8 +391,7 @@ def test_grain_dataloader_buckets_and_epochs() -> None:
 
 
 def test_model_end_to_end_jit_grad() -> None:
-    cfg = _tiny_config()
-    model = build_tdt_model(cfg)
+    model = _tiny_model()
     rng = jax.random.PRNGKey(3)
     feats = jax.random.normal(rng, (2, 32, 80), dtype=jnp.float32)
     feat_lens = jnp.array([32, 24], dtype=jnp.int32)
@@ -439,8 +434,7 @@ def test_model_end_to_end_jit_grad() -> None:
 
 
 def test_model_jaxtyping_dynamic_checks() -> None:
-    cfg = _tiny_config()
-    model = build_tdt_model(cfg)
+    model = _tiny_model()
     rng = jax.random.PRNGKey(0)
     feats = jnp.ones((2, 32, 80), dtype=jnp.float32)
     feat_lens = jnp.array([32, 24], dtype=jnp.int32)
@@ -611,29 +605,30 @@ def test_conformer_encoder_strict_causality_and_locality() -> None:
 
 
 def test_conformer_lstm_step_equivalence_jit_grad_and_decode() -> None:
-    cfg = TDTConfig(
-        vocab_size=28,
-        blank_id=0,
+    model = TDTModel(
+        encoder=build_conformer_encoder(
+            d_model=32,
+            num_heads=4,
+            num_layers=2,
+            d_ff=64,
+            conv_channels=16,
+            conv_kernel_size=5,
+            dropout_rate=0.1,
+            causal=True,
+            left_context=4,
+        ),
+        predictor=LSTMPredictionNetwork(
+            vocab_size=28,
+            embed_dim=16,
+            hidden_dim=32,
+            num_layers=2,
+            dropout_rate=0.1,
+        ),
+        joiner=TDTJoiner(
+            vocab_size=28, num_durations=5, joint_dim=32, dropout_rate=0.1
+        ),
         durations=(0, 1, 2, 3, 4),
-        encoder_type="conformer",
-        d_model=32,
-        num_heads=4,
-        num_layers=2,
-        d_ff=64,
-        conv_channels=16,
-        conv_kernel_size=5,
-        encoder_dropout=0.1,
-        causal=True,
-        left_context=4,
-        predictor_type="lstm",
-        pred_embed_dim=16,
-        pred_hidden_dim=32,
-        pred_num_layers=2,
-        pred_dropout=0.1,
-        joint_dim=32,
-        joint_dropout=0.1,
     )
-    model = build_tdt_model(cfg)
     assert isinstance(model.encoder, SpeechEncoder)
     assert isinstance(model.encoder.blocks, tuple)
     assert isinstance(model.encoder.blocks[0], ConformerEncoderLayer)
@@ -754,31 +749,37 @@ def test_conformer_lstm_step_equivalence_jit_grad_and_decode() -> None:
 
 
 def test_conformer_lstm_bfloat16_and_8x_subsampling() -> None:
-    cfg = TDTConfig(
-        vocab_size=28,
-        blank_id=0,
+    model = TDTModel(
+        encoder=build_conformer_encoder(
+            d_model=32,
+            num_heads=4,
+            num_layers=2,
+            d_ff=64,
+            conv_channels=16,
+            conv_kernel_size=5,
+            subsampling_factor=8,
+            dropout_rate=0.1,
+            causal=True,
+            left_context=4,
+            dtype=jnp.bfloat16,
+        ),
+        predictor=LSTMPredictionNetwork(
+            vocab_size=28,
+            embed_dim=16,
+            hidden_dim=32,
+            num_layers=1,
+            dropout_rate=0.1,
+            dtype=jnp.bfloat16,
+        ),
+        joiner=TDTJoiner(
+            vocab_size=28,
+            num_durations=5,
+            joint_dim=32,
+            dropout_rate=0.1,
+            dtype=jnp.bfloat16,
+        ),
         durations=(0, 1, 2, 3, 4),
-        encoder_type="conformer",
-        d_model=32,
-        num_heads=4,
-        num_layers=2,
-        d_ff=64,
-        conv_channels=16,
-        conv_kernel_size=5,
-        subsampling_factor=8,
-        encoder_dropout=0.1,
-        causal=True,
-        left_context=4,
-        predictor_type="lstm",
-        pred_embed_dim=16,
-        pred_hidden_dim=32,
-        pred_num_layers=1,
-        pred_dropout=0.1,
-        joint_dim=32,
-        joint_dropout=0.1,
-        compute_dtype="bfloat16",
     )
-    model = build_tdt_model(cfg)
     rng = jax.random.PRNGKey(55)
     feats = jax.random.normal(rng, (2, 64, 80), dtype=jnp.float32)
     feat_lens = jnp.array([64, 48], dtype=jnp.int32)
@@ -817,33 +818,34 @@ def test_conformer_lstm_bfloat16_and_8x_subsampling() -> None:
 
 
 def test_local_transformer_predictor_kv_cache_equivalence_and_grad() -> None:
-    cfg = TDTConfig(
-        vocab_size=28,
-        blank_id=0,
+    model = TDTModel(
+        encoder=build_conformer_encoder(
+            d_model=32,
+            num_heads=4,
+            num_layers=1,
+            d_ff=64,
+            conv_channels=16,
+            conv_kernel_size=5,
+            subsampling_factor=8,
+            dropout_rate=0.1,
+            causal=True,
+            left_context=4,
+        ),
+        predictor=LocalTransformerPredictionNetwork(
+            vocab_size=28,
+            embed_dim=16,
+            hidden_dim=32,
+            num_heads=4,
+            num_layers=2,
+            d_ff=64,
+            left_context=2,
+            dropout_rate=0.1,
+        ),
+        joiner=TDTJoiner(
+            vocab_size=28, num_durations=5, joint_dim=32, dropout_rate=0.1
+        ),
         durations=(0, 1, 2, 3, 4),
-        encoder_type="conformer",
-        d_model=32,
-        num_heads=4,
-        num_layers=1,
-        d_ff=64,
-        conv_channels=16,
-        conv_kernel_size=5,
-        subsampling_factor=8,
-        encoder_dropout=0.1,
-        causal=True,
-        left_context=4,
-        predictor_type="local_transformer",
-        pred_embed_dim=16,
-        pred_hidden_dim=32,
-        pred_num_layers=2,
-        pred_num_heads=4,
-        pred_d_ff=64,
-        pred_left_context=2,
-        pred_dropout=0.1,
-        joint_dim=32,
-        joint_dropout=0.1,
     )
-    model = build_tdt_model(cfg)
     assert isinstance(model.predictor, LocalTransformerPredictionNetwork)
     assert isinstance(model.predictor, PredictionNetwork)
 
@@ -961,32 +963,33 @@ def test_local_transformer_predictor_kv_cache_equivalence_and_grad() -> None:
 
 def test_v2_embedding_predictor_equivalence_and_hat_grad() -> None:
     """Verify build_v2_embed_predictor matches full/step outputs and trains with HAT-TDT."""
-    cfg = TDTConfig(
-        vocab_size=16,
-        blank_id=0,
+    model = TDTModel(
+        encoder=build_conformer_encoder(
+            d_model=24,
+            num_heads=4,
+            num_layers=2,
+            d_ff=48,
+            conv_channels=12,
+            conv_kernel_size=5,
+            subsampling_factor=8,
+            causal=True,
+            left_context=4,
+            use_rope=False,
+        ),
+        predictor=build_v2_embed_predictor(
+            vocab_size=16,
+            embed_dim=16,
+            hidden_dim=24,
+            context_size=2,
+            num_heads=4,
+            dropout_rate=0.1,
+        ),
+        joiner=TDTJoiner(
+            vocab_size=16, num_durations=5, joint_dim=24, dropout_rate=0.1
+        ),
         durations=(0, 1, 2, 3, 4),
-        encoder_type="conformer",
-        d_model=24,
-        num_heads=4,
-        num_layers=2,
-        d_ff=48,
-        conv_channels=12,
-        conv_kernel_size=5,
-        subsampling_factor=8,
-        causal=True,
-        left_context=4,
-        use_rope=False,
-        predictor_type="v2_embed",
-        pred_embed_dim=16,
-        pred_hidden_dim=24,
-        pred_context_size=2,
-        pred_num_heads=4,
-        pred_dropout=0.1,
-        joint_dim=24,
-        joint_dropout=0.1,
         hat=True,
     )
-    model = build_tdt_model(cfg)
     assert isinstance(model.predictor, WindowedPredictionNetwork)
     assert isinstance(model.predictor.pooler, MultiHeadPosPooler)
     assert isinstance(model.predictor, PredictionNetwork)
@@ -1107,32 +1110,54 @@ def test_remat_scan_encoder_causality_and_grad(
     encoder_type: str, remat: bool
 ) -> None:
     """Verify ScannedBlockStack (nn.remat_scan) stacks params, keeps strict causality, and diffs cleanly."""
-    cfg = TDTConfig(
-        vocab_size=16,
-        blank_id=0,
-        durations=(0, 1, 2, 3, 4),
-        encoder_type=encoder_type,
-        d_model=24,
-        num_heads=4,
-        num_layers=3,
-        d_ff=48,
-        conv_channels=12,
-        conv_kernel_size=3,
-        subsampling_factor=4,
-        encoder_dropout=0.1,
-        causal=True,
-        left_context=2,
-        scan_layers=True,
-        remat=remat,
-        predictor_type="stateless",
-        pred_embed_dim=16,
-        pred_context_size=2,
-        joint_dim=24,
-        joint_dropout=0.1,
-        hat=True,
-        compute_dtype="bfloat16",
+    num_layers = 3
+    enc = (
+        build_transformer_encoder(
+            d_model=24,
+            num_heads=4,
+            num_layers=num_layers,
+            d_ff=48,
+            conv_channels=12,
+            subsampling_factor=4,
+            dropout_rate=0.1,
+            causal=True,
+            left_context=2,
+            scan_layers=True,
+            remat=remat,
+            dtype=jnp.bfloat16,
+        )
+        if encoder_type == "transformer"
+        else build_conformer_encoder(
+            d_model=24,
+            num_heads=4,
+            num_layers=num_layers,
+            d_ff=48,
+            conv_channels=12,
+            conv_kernel_size=3,
+            subsampling_factor=4,
+            dropout_rate=0.1,
+            causal=True,
+            left_context=2,
+            scan_layers=True,
+            remat=remat,
+            dtype=jnp.bfloat16,
+        )
     )
-    model = build_tdt_model(cfg)
+    model = TDTModel(
+        encoder=enc,
+        predictor=build_stateless_predictor(
+            vocab_size=16, embed_dim=16, context_size=2, dtype=jnp.bfloat16
+        ),
+        joiner=TDTJoiner(
+            vocab_size=16,
+            num_durations=5,
+            joint_dim=24,
+            dropout_rate=0.1,
+            dtype=jnp.bfloat16,
+        ),
+        durations=(0, 1, 2, 3, 4),
+        hat=True,
+    )
     assert isinstance(model.encoder, SpeechEncoder)
     assert isinstance(model.encoder.blocks, ScannedBlockStack)
 
@@ -1148,7 +1173,7 @@ def test_remat_scan_encoder_causality_and_grad(
     # All block parameters must be stacked along axis 0 with leading dim == num_layers
     block_leaves = jax.tree_util.tree_leaves(params["encoder"]["blocks"])
     assert len(block_leaves) > 0
-    assert all(leaf.shape[0] == cfg.num_layers for leaf in block_leaves)
+    assert all(leaf.shape[0] == num_layers for leaf in block_leaves)
     assert all(leaf.dtype == jnp.float32 for leaf in block_leaves)
 
     # Strict causality: perturbing future frames [32..63] must not affect subsampled frames [0..7]

@@ -8,7 +8,7 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
 
 - **No `beartype`**: Use `jaxtyping` + `typeguard==2.13.3` via direct imports (`from jaxtyping import ...`, `from typeguard import typechecked`, `@jaxtyped(typechecker=typechecked)`). Do **not** introduce `beartype` or a wrapper `types.py` module.
 - **No `__all__` or banner comments**: Do **not** use `__all__` in modules (prefix non-public helpers/classes with `_`), and do **not** add dashed `# ---` section separator comments.
-- **Google Python Style & clean naming**: Follow Google Python Style enforced via `ruff` (`line-length = 80`, `snake_case` functions including `build_*` factories, `DTypeLike` instead of `Any`, plain Google-style docstrings without Sphinx RST markup, minimal `src/jax_tdt/__init__.py`). Name `Protocol` interfaces directly (`Encoder`, `PredictionNetwork`, `Joiner`, `Tokenizer`, `FeatureExtractor`, `WaveformAugment`, `FeatureAugment`, `DataLoader`) without a `*Protocol` suffix.
+- **Google Python Style & Lingvo-style Python configs**: Follow Google Python Style enforced via `ruff` (`line-length = 80`, `snake_case` functions including `build_*` factories, `DTypeLike` instead of `Any`, plain Google-style docstrings without Sphinx RST markup, minimal `src/jax_tdt/__init__.py`). Name `Protocol` interfaces directly (`Encoder`, `PredictionNetwork`, `Joiner`, `Tokenizer`, `FeatureExtractor`, `WaveformAugment`, `FeatureAugment`, `DataLoader`) without a `*Protocol` suffix. Configure experiments via standalone `.py` snippets in `configs/` defining `get_config()` (no flag walls, no flat `TDTConfig`, no JSON config serialization); dump inference graphs as self-contained StableHLO SavedModels via `jax.export`.
 - **Protocol-based loose coupling**: Keep encoder, prediction network, joiner, tokenizer, feature extractor, waveform/feature augmentations, and dataloaders decoupled via `@runtime_checkable` `Protocol`s in `src/jax_tdt/protocols.py`.
 - **Dataloading**: Use `grain.python` (`pygrain`) for dataloaders (`GrainDataLoader` for AN4, `GrainLibriSpeechDataLoader` for lazy LibriSpeech loading).
 - **Lint, type & test checks**: Always keep `ruff check`, `ruff format --check`, `pyright` (`0 errors, 0 warnings`), and `pytest` passing before committing.
@@ -24,23 +24,23 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
 - `src/jax_tdt/encoder.py` — Pure-composition `SpeechEncoder(frontend, blocks)`, `ScannedBlockStack` (`nn.remat_scan` for constant compile time & $O(1)$ depth activation memory), `TransformerEncoderLayer`, `ConformerEncoderLayer`, and `build_transformer_encoder` / `build_conformer_encoder` builders (all supporting `bfloat16` compute with `float32` params/softmax/RoPE).
 - `src/jax_tdt/predictor.py` — Pure-composition `WindowedPredictionNetwork(pooler)` (`ConcatPooler` via `build_stateless_predictor`, `MultiHeadPosPooler` via `build_v2_embed_predictor` for Google Botros et al. 2021), `LSTMPredictionNetwork`, and `LocalTransformerPredictionNetwork` (causal local-window Transformer with fixed-size $O(L)$ KV cache).
 - `src/jax_tdt/joiner.py` — `TDTJoiner` (outputs separate token and duration logits).
-- `src/jax_tdt/model.py` — `TDTConfig`, minimal `TDTModel` container, `build_tdt_model`.
+- `src/jax_tdt/model.py` — Minimal `TDTModel(encoder, predictor, joiner)` container (composed directly in Python configs).
+- `src/jax_tdt/config.py` — Lingvo-style Python config dataclasses (`TDTExperiment`, `BestRQExperiment`) and path-based `load_config()`.
+- `src/jax_tdt/export.py` — Dynamic-shape `(batch, time, feat)` StableHLO SavedModel export (`export_stablehlo`) and standalone inference loader (`load_stablehlo` / `StableHLOASR`) via `jax.export`.
 - `src/jax_tdt/optim.py` — Portable step-based LR schedules (`cosine`, `wsd`, `inv_sqrt`) and optimizers (`adamw`, `rmspropw` [pure & LaPropW], `muon` with hidden-2D routing + `consistent_rms=0.2`, `ademamix`, `lion`) with 2D-only weight decay masking.
 - `src/jax_tdt/bestrq.py` — Lingvo/Praxis-style BEST-RQ self-supervised pretraining (`RandomProjectionQuantizer`, `apply_bestrq_mask`, `BestRQModel`, `bestrq_loss`, causal & bidirectional frame-stacking alignment).
-- `src/jax_tdt/train_utils.py` — Shared CLI training helpers (`count_parameters`, `configure_jax`, `update_ema`, `append_jsonl`, `load_librispeech_splits`).
-- `scripts/pretrain_bestrq.py` — Unlabeled 960h BEST-RQ pretraining CLI (`_NoOpTokenizer`, atomic `encoder.msgpack` checkpoints, TensorBoard logging).
-- `scripts/migrate_checkpoint.py` — CLI utility to migrate legacy flat-key `.msgpack` checkpoints to the pure-composition parameter layout.
+- `src/jax_tdt/train_utils.py` — Shared runner helpers (`count_parameters`, `configure_jax`, `update_ema`, `load_librispeech_splits`).
 - `src/jax_tdt/decoding/` — Modular decoding subpackage: `step.py` (`TDTDecodeFns`, `make_decode_fns`), `greedy.py` (`GreedyOutput`, `make_jit_greedy_decoder` via `jax.lax.while_loop`), `beam.py` (`BeamOutput`, `make_jit_beam_decoder` via `jax.lax.scan` + ring buffer + 64-bit rolling-hash prefix merging), `reference.py` (`tdt_greedy_decode`, `tdt_beam_search`), and `dataset.py` (`decode_dataset`).
 - `src/jax_tdt/features.py` — `LogMelFeatureExtractor` (80-dim Log-Mel + CMVN), `SpeedPerturbAugment`, `SpecAugment`.
 - `src/jax_tdt/tokenizer.py` — `SentencePieceTokenizer` (`blank=0`, shifts SPM piece IDs by `+1`).
 - `src/jax_tdt/data.py` — CMU AN4 dataset downloader, `CharTokenizer`, `GrainDataLoader`.
 - `src/jax_tdt/librispeech.py` — LibriSpeech downloader, cached JSON manifest parser, lazy `GrainLibriSpeechDataLoader` with jittered length-bucketed padding (`bucket_sort=True`).
-- `src/jax_tdt/checkpoint.py` — Atomic checkpoint (`save_checkpoint`/`load_checkpoint`) and resumable training-state (`save_train_state`/`load_train_state`) serialization supporting both `CharTokenizer` and `SentencePieceTokenizer`.
-- `src/jax_tdt/tensorboard.py` — Lightweight `TensorBoardLogger` wrapper (`tensorboardX`) for real-time loss, LR, CER/WER, `frames/step`, duration distributions, and sample transcripts.
-- `scripts/train.py` / `scripts/eval.py` — CMU AN4 training & evaluation scripts.
-- `scripts/train_librispeech.py` — LibriSpeech + SentencePiece training script (defaults to streaming causal + local attention, `--resume`, `--eval-every-updates`, `--extra-dev-split`, native `--tensorboard`).
-- `scripts/eval_librispeech.py` — Standalone multi-split LibriSpeech evaluation script (greedy + beam search, CER/WER, `frames/step`, duration distribution, RTF, JSON/JSONL export, optional `--tb-log-dir`).
-- `scripts/tb_sync.py` — Utility to tail `history.jsonl` / logs into TensorBoard event files.
+- `src/jax_tdt/checkpoint.py` — Pure `.msgpack` atomic weight (`save_params`/`load_params`) and resumable training-state (`save_train_state`/`load_train_state`) serialization (zero JSON config files).
+- `src/jax_tdt/tensorboard.py` — Lightweight `TensorBoardLogger` wrapper (`tensorboardX`).
+- `configs/` — Standalone Lingvo-style Python experiment configs (`an4.py`, `ls100_streaming.py`, `ls960_streaming.py`, `bestrq_ls960.py`, `librilight_1h_ft.py`).
+- `scripts/train.py` — Unified trainer for any `TDTExperiment` or `BestRQExperiment` config (`python scripts/train.py configs/ls960_streaming.py [--resume]`), auto-exporting StableHLO SavedModels.
+- `scripts/export.py` — Standalone `.msgpack` + Python config → StableHLO SavedModel exporter.
+- `scripts/eval.py` — Evaluates StableHLO SavedModels (zero model code/JSON) or `(config.py, .msgpack)` checkpoints on LibriSpeech or AN4.
 - `tests/` — Unit tests for TDT loss (`test_tdt_loss.py`), model & streaming causality/locality (`test_model.py`), decoding (`test_decoding.py`), SentencePiece & LibriSpeech loader (`test_sentencepiece.py`), checkpoint/resume (`test_checkpoint.py`), and CER/WER (`test_metrics.py`).
 
 ---
@@ -126,7 +126,7 @@ pip install -U pip
 pip install -e ".[cuda12,dev]"
 
 # Lint & format check (Google Python Style via ruff)
-ruff check src scripts tests && ruff format --check src scripts tests
+ruff check src configs scripts tests && ruff format --check src configs scripts tests
 
 # Static type check
 pyright
@@ -137,23 +137,23 @@ JAX_PLATFORMS=cpu pytest
 
 ---
 
-## 5. Resuming the LibriSpeech Streaming Experiment
+## 5. Running Experiments & StableHLO Export
 
-`scripts/train_librispeech.py` automatically downloads/extracts `train-clean-100`, `dev-clean`, and `test-clean` (~7 GB total) into `--data-dir` if not already present, caches manifests, trains (or reuses) `spm_bpe_512.model` in `--save-dir`, and defaults to streaming mode (`--causal`, `--left-context 64` = 2.56s per layer at 40ms/frame).
+Edit or copy any Python config in `configs/` (defining `get_config()`) and run:
 
 ```bash
-# Default streaming run (7.07M params: 8L Transformer, d_model=256, causal=True, left_context=64, BPE 512)
-python scripts/train_librispeech.py \
-  --data-dir /path/to/data/librispeech \
-  --save-dir /path/to/checkpoints_ls100 \
-  --epochs 50 \
-  --batch-size 4 \
-  --grad-accum 8 \
-  --eval-every 5 \
-  --eval-max-utts 200 \
-  --beam-size 8
-```
+# Train TDT or BEST-RQ from a standalone Python config
+python scripts/train.py configs/ls100_streaming.py [--resume]
 
-Tips for the new machine:
-- If the new machine has more GPU VRAM, increase `--batch-size` and reduce `--grad-accum` proportionally (keeping effective batch size `batch_size * grad_accum = 32`, or scaling LR accordingly).
-- If the previous machine's NAS (`/mnt/xigmanas/work/tdt`) is mounted on the new machine, point `--data-dir /mnt/xigmanas/work/tdt/librispeech` and `--save-dir /mnt/xigmanas/work/tdt/checkpoints_ls100` to reuse the already-extracted dataset, manifests, and `spm_bpe_512.model`.
+# Export a trained .msgpack checkpoint + config to a self-contained StableHLO SavedModel
+python scripts/export.py configs/ls100_streaming.py \
+  --ckpt checkpoints/ls100_streaming/best.msgpack \
+  --out checkpoints/ls100_streaming/saved_model
+
+# Evaluate a StableHLO SavedModel directly (no Python config or Flax model code needed)
+python scripts/eval.py \
+  --saved-model checkpoints/ls100_streaming/saved_model \
+  --data-dir /mnt/xigmanas/work/tdt/librispeech \
+  --splits dev-clean test-clean \
+  --mode both
+```
