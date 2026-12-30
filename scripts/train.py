@@ -27,7 +27,8 @@ from jax_tdt.loss import tdt_loss
 from jax_tdt.metrics import compute_cer, compute_wer
 from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
 from jax_tdt.protocols import FeatureAugmentProtocol
-from jax_tdt.types import Array, Float, Int, PRNGKeyArray, PyTree, typechecked
+from jaxtyping import Array, Float, Int, PRNGKeyArray, PyTree, jaxtyped
+from typeguard import typechecked
 
 
 def count_parameters(params: PyTree) -> int:
@@ -63,7 +64,7 @@ def build_train_and_eval_steps(
     ema_decay: float,
 ):
     @jax.jit
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def train_step(
         params: PyTree,
         ema_params: PyTree,
@@ -121,7 +122,7 @@ def build_train_and_eval_steps(
         return new_params, new_ema_params, new_opt_state, loss, grad_norm
 
     @jax.jit
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def eval_loss_step(
         params: PyTree,
         feats: Float[Array, "batch time feat"],

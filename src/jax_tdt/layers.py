@@ -10,7 +10,8 @@ import jax
 import jax.numpy as jnp
 
 from jax_tdt.rope import apply_rope
-from jax_tdt.types import Array, Bool, Float, Int, typechecked
+from jaxtyping import Array, Bool, Float, Int, jaxtyped
+from typeguard import typechecked
 
 _ACTIVATIONS: dict[str, Callable[[Array], Array]] = {
     "gelu": nn.gelu,
@@ -19,7 +20,7 @@ _ACTIVATIONS: dict[str, Callable[[Array], Array]] = {
 }
 
 
-@typechecked
+@jaxtyped(typechecker=typechecked)
 def subsampled_lengths(
     lengths: Int[Array, "batch"],
     subsampling_factor: int = 4,
@@ -30,7 +31,7 @@ def subsampled_lengths(
     return (lengths + subsampling_factor - 1) // subsampling_factor
 
 
-@typechecked
+@jaxtyped(typechecker=typechecked)
 def build_attention_mask(
     padding_mask: Bool[Array, "batch time"],
     causal: bool = False,
@@ -73,7 +74,7 @@ class Conv2dSubsampling(nn.Module):
     dtype: Any = jnp.float32
 
     @nn.compact
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         feats: Float[Array, "batch time feat"],
@@ -140,7 +141,7 @@ class MultiHeadSelfAttention(nn.Module):
     dtype: Any = jnp.float32
 
     @nn.compact
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         x: Float[Array, "batch time d_model"],
@@ -195,7 +196,7 @@ class ConformerConvModule(nn.Module):
     dtype: Any = jnp.float32
 
     @nn.compact
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         x: Float[Array, "batch time d_model"],

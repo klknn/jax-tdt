@@ -17,7 +17,8 @@ from jax_tdt.layers import (
     mask_padded,
     subsampled_lengths,
 )
-from jax_tdt.types import Array, Bool, Float, Int, typechecked
+from jaxtyping import Array, Bool, Float, Int, jaxtyped
+from typeguard import typechecked
 
 
 class TransformerEncoderLayer(nn.Module):
@@ -26,7 +27,7 @@ class TransformerEncoderLayer(nn.Module):
     attn: MultiHeadSelfAttention
     ffn: FeedForward
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         x: Float[Array, "batch time d_model"],
@@ -48,7 +49,7 @@ class ConformerEncoderLayer(nn.Module):
     dtype: Any = jnp.float32
 
     @nn.compact
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         x: Float[Array, "batch time d_model"],
@@ -77,7 +78,7 @@ class ScannedBlockStack(nn.Module):
     remat: bool = True
 
     @nn.compact
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         x: Float[Array, "batch time d_model"],
@@ -114,7 +115,7 @@ class SpeechEncoder(nn.Module):
     dtype: Any = jnp.float32
 
     @nn.compact
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         feats: Float[Array, "batch time feat"],
@@ -233,18 +234,3 @@ def ConformerEncoder(
         else tuple(_make_block() for _ in range(num_layers))
     )
     return SpeechEncoder(frontend=frontend, blocks=blocks, dtype=dtype)
-
-
-__all__ = [
-    "ConformerConvModule",
-    "ConformerEncoder",
-    "ConformerEncoderLayer",
-    "Conv2dSubsampling",
-    "MultiHeadSelfAttention",
-    "ScannedBlockStack",
-    "SpeechEncoder",
-    "TransformerEncoder",
-    "TransformerEncoderLayer",
-    "build_attention_mask",
-    "subsampled_lengths",
-]

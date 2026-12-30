@@ -20,7 +20,8 @@ import functools
 import jax
 import jax.numpy as jnp
 
-from jax_tdt.types import Array, Float, Int, typechecked
+from jaxtyping import Array, Float, Int, jaxtyped
+from typeguard import typechecked
 
 _NEG_INF = -jnp.inf
 
@@ -479,7 +480,7 @@ def _validate_durations(durations: tuple[int, ...], num_durations: int) -> None:
         raise ValueError(f"durations must include at least one positive duration, got {durations}")
 
 
-@typechecked
+@jaxtyped(typechecker=typechecked)
 def tdt_loss(
     token_logits: Float[Array, "batch time target_plus_1 vocab"],
     duration_logits: Float[Array, "batch time target_plus_1 num_durations"],

@@ -7,7 +7,8 @@ from typing import Any
 import flax.linen as nn
 import jax.numpy as jnp
 
-from jax_tdt.types import Array, Float, typechecked
+from jaxtyping import Array, Float, jaxtyped
+from typeguard import typechecked
 
 
 class TDTJoiner(nn.Module):
@@ -29,7 +30,7 @@ class TDTJoiner(nn.Module):
         self.token_head = dense(self.vocab_size, "token_head")
         self.duration_head = dense(self.num_durations, "duration_head")
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         enc_out: Float[Array, "batch time enc_dim"],
@@ -44,7 +45,7 @@ class TDTJoiner(nn.Module):
         joint_h = self.dropout(joint_h, deterministic=deterministic)
         return self.token_head(joint_h), self.duration_head(joint_h)
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def join_step(
         self,
         enc_frame: Float[Array, "batch enc_dim"],

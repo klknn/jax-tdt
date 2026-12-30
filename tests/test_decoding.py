@@ -21,7 +21,7 @@ from jax_tdt.decoding import (
 )
 from jax_tdt.loss import tdt_loss
 from jax_tdt.model import TDTConfig, build_tdt_model
-from jax_tdt.types import PyTree
+from jaxtyping import PyTree
 
 
 @pytest.mark.parametrize("hat", [False, True])
@@ -272,8 +272,8 @@ def test_jit_greedy_and_beam_match_python_reference(predictor_type: str, hat: bo
         max_output_len=16,
     )
 
-    g_toks, g_lens, g_scores, g_steps, g_dcnt = jit_greedy(enc_out, enc_lens)
-    b_toks, b_lens, b_scores = jit_beam(enc_out, enc_lens)
+    g_out = jit_greedy(enc_out, enc_lens)
+    b_out = jit_beam(enc_out, enc_lens)
 
     for i in range(3):
         t_len = int(enc_lens[i])
@@ -285,12 +285,12 @@ def test_jit_greedy_and_beam_match_python_reference(predictor_type: str, hat: bo
             blank_id=model.blank_id,
             max_symbols_per_step=5,
         )
-        got_g_tokens = tuple(int(x) for x in np.asarray(g_toks[i, : int(g_lens[i])]))
+        got_g_tokens = tuple(int(x) for x in np.asarray(g_out.tokens[i, : int(g_out.lengths[i])]))
         assert got_g_tokens == ref_g.tokens
-        assert int(g_steps[i]) == ref_g.num_steps
-        np.testing.assert_allclose(float(g_scores[i]), ref_g.score, rtol=1e-4, atol=1e-4)
+        assert int(g_out.num_steps[i]) == ref_g.num_steps
+        np.testing.assert_allclose(float(g_out.scores[i]), ref_g.score, rtol=1e-4, atol=1e-4)
         for k, d in enumerate(model.durations):
-            assert int(g_dcnt[i, k]) == ref_g.duration_counts[d]
+            assert int(g_out.dur_counts[i, k]) == ref_g.duration_counts[d]
 
         ref_b = tdt_beam_search(
             enc_out[i],
@@ -302,9 +302,11 @@ def test_jit_greedy_and_beam_match_python_reference(predictor_type: str, hat: bo
             max_symbols_per_step=2,
             top_k_tokens=cfg.vocab_size,
         )
-        got_b_tokens = tuple(int(x) for x in np.asarray(b_toks[i, 0, : int(b_lens[i, 0])]))
+        got_b_tokens = tuple(
+            int(x) for x in np.asarray(b_out.tokens[i, 0, : int(b_out.lengths[i, 0])])
+        )
         assert got_b_tokens == ref_b[0].tokens
-        np.testing.assert_allclose(float(b_scores[i, 0]), ref_b[0].score, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(float(b_out.scores[i, 0]), ref_b[0].score, rtol=1e-4, atol=1e-4)
 
 
 def test_decode_dataset_greedy_and_beam() -> None:

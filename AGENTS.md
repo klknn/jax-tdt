@@ -6,7 +6,8 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
 
 ## 1. Hard Constraints & Coding Conventions
 
-- **No `beartype`**: Use `jaxtyping` + `typeguard==2.13.3` via `jax_tdt.types.typechecked`. Do **not** introduce `beartype`.
+- **No `beartype`**: Use `jaxtyping` + `typeguard==2.13.3` via direct imports (`from jaxtyping import ...`, `from typeguard import typechecked`, `@jaxtyped(typechecker=typechecked)`). Do **not** introduce `beartype` or a wrapper `types.py` module.
+- **No `__all__` or banner comments**: Do **not** use `__all__` in modules (prefix non-public helpers/classes with `_`), and do **not** add dashed `# ---` section separator comments.
 - **Protocol-based loose coupling**: Keep encoder, prediction network, joiner, tokenizer, feature extractor, waveform/feature augmentations, and dataloaders decoupled via `@runtime_checkable` `Protocol`s in `src/jax_tdt/protocols.py`.
 - **Dataloading**: Use `grain.python` (`pygrain`) for dataloaders (`GrainDataLoader` for AN4, `GrainLibriSpeechDataLoader` for lazy LibriSpeech loading).
 - **Type & test checks**: Always keep `pyright` at `0 errors, 0 warnings` and `pytest` passing before committing.
@@ -16,7 +17,6 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
 ## 2. Repository Map
 
 - `src/jax_tdt/protocols.py` — Structural `Protocol` definitions for all swappable components.
-- `src/jax_tdt/types.py` — `jaxtyping` aliases and `typechecked` decorator (`typeguard`).
 - `src/jax_tdt/loss.py` — Exact Forward-Backward TDT loss (`jax.lax.scan` + $O(\log U)$ `associative_scan` for $d=0$ transitions, closed-form `custom_vjp`, $\sigma$ logit under-normalization, FastEmit $\lambda$, and optional Hybrid Autoregressive Transducer `hat=True` factorization via `hat_token_log_probs`).
 - `src/jax_tdt/rope.py` — `apply_rope` (`float32` Rotary Position Embeddings with optional explicit positions).
 - `src/jax_tdt/layers.py` — Reusable Pre-LN building blocks (`Conv2dSubsampling`, `FeedForward`, `MultiHeadSelfAttention`, `ConformerConvModule`) and `subsampled_lengths` / `build_attention_mask` / `mask_padded`.
@@ -28,7 +28,7 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
 - `src/jax_tdt/bestrq.py` — Lingvo/Praxis-style BEST-RQ self-supervised pretraining (`RandomProjectionQuantizer`, `apply_bestrq_mask`, `BestRQModel`, `bestrq_loss`, causal & bidirectional frame-stacking alignment).
 - `scripts/pretrain_bestrq.py` — Unlabeled 960h BEST-RQ pretraining CLI (`_NoOpTokenizer`, atomic `encoder.msgpack` checkpoints, TensorBoard logging).
 - `scripts/migrate_checkpoint.py` — CLI utility to migrate legacy flat-key `.msgpack` checkpoints to the pure-composition parameter layout.
-- `src/jax_tdt/decoding.py` — Protocol-agnostic `tdt_greedy_decode` / `tdt_beam_search`, plus on-device `vmap`-batched `make_jit_greedy_decoder` (`jax.lax.while_loop`) and `make_jit_beam_decoder` (`jax.lax.scan` + ring buffer + $O(C^2)$ 64-bit rolling-hash `logaddexp` prefix merging) used by `decode_dataset`.
+- `src/jax_tdt/decoding.py` — Protocol-agnostic `tdt_greedy_decode` / `tdt_beam_search`, plus PyTree-dataclass-based, `jaxtyping`-annotated on-device `vmap`-batched `make_jit_greedy_decoder` (`jax.lax.while_loop` → `GreedyOutput`) and `make_jit_beam_decoder` (`jax.lax.scan` + ring buffer + $O(C^2)$ 64-bit rolling-hash `logaddexp` prefix merging → `BeamOutput`) used by `decode_dataset`.
 - `src/jax_tdt/features.py` — `LogMelFeatureExtractor` (80-dim Log-Mel + CMVN), `SpeedPerturbAugment`, `SpecAugment`.
 - `src/jax_tdt/tokenizer.py` — `SentencePieceTokenizer` (`blank=0`, shifts SPM piece IDs by `+1`).
 - `src/jax_tdt/data.py` — CMU AN4 dataset downloader, `CharTokenizer`, `GrainDataLoader`.

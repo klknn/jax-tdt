@@ -50,7 +50,8 @@ from jax_tdt.protocols import (
     TokenizerProtocol,
     WaveformAugmentProtocol,
 )
-from jax_tdt.types import Array, Float, Int, PyTree, typechecked
+from jaxtyping import Array, Float, Int, PyTree, jaxtyped
+from typeguard import typechecked
 
 
 def _tiny_config() -> TDTConfig:
@@ -204,7 +205,7 @@ def test_swappable_custom_protocol_components() -> None:
         enc_dim: int = 16
 
         @nn.compact
-        @typechecked
+        @jaxtyped(typechecker=typechecked)
         def __call__(
             self,
             feats: Float[Array, "batch time feat"],
@@ -224,7 +225,7 @@ def test_swappable_custom_protocol_components() -> None:
         def setup(self) -> None:
             self.emb = nn.Embed(self.vocab_size, self.pred_dim)
 
-        @typechecked
+        @jaxtyped(typechecker=typechecked)
         def __call__(
             self,
             targets: Int[Array, "batch target"],
@@ -236,7 +237,7 @@ def test_swappable_custom_protocol_components() -> None:
             seq = jnp.concatenate([bos, targets], axis=1)
             return jnp.cumsum(self.emb(seq), axis=1)
 
-        @typechecked
+        @jaxtyped(typechecker=typechecked)
         def init_state(
             self,
             batch_size: int,
@@ -245,7 +246,7 @@ def test_swappable_custom_protocol_components() -> None:
             h = self.emb(bos)
             return h, h
 
-        @typechecked
+        @jaxtyped(typechecker=typechecked)
         def step(
             self,
             token: Int[Array, "batch"],
@@ -267,7 +268,7 @@ def test_swappable_custom_protocol_components() -> None:
             self.pp = nn.Dense(self.joint_dim)
             self.out = nn.Dense(self.vocab_size + self.num_durations)
 
-        @typechecked
+        @jaxtyped(typechecker=typechecked)
         def __call__(
             self,
             enc_out: Float[Array, "batch time enc_dim"],
@@ -282,7 +283,7 @@ def test_swappable_custom_protocol_components() -> None:
             logits = self.out(h)
             return logits[..., : self.vocab_size], logits[..., self.vocab_size :]
 
-        @typechecked
+        @jaxtyped(typechecker=typechecked)
         def join_step(
             self,
             enc_frame: Float[Array, "batch enc_dim"],

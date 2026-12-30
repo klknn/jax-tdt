@@ -38,7 +38,8 @@ from jax_tdt.optim import OptimConfig, build_optimizer, resolve_schedule_steps
 from jax_tdt.protocols import FeatureAugmentProtocol
 from jax_tdt.tensorboard import TensorBoardLogger
 from jax_tdt.tokenizer import SentencePieceTokenizer
-from jax_tdt.types import Array, Float, Int, PRNGKeyArray, PyTree, typechecked
+from jaxtyping import Array, Float, Int, PRNGKeyArray, PyTree, jaxtyped
+from typeguard import typechecked
 
 
 def count_parameters(params: PyTree) -> int:
@@ -134,7 +135,7 @@ def build_grad_and_update_fns(
         return jnp.float32(0.0), jax.tree_util.tree_map(jnp.zeros_like, params)
 
     @jax.jit
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def accum_loss_and_grads(
         accum_loss: Float[Array, ""],
         accum_grads: PyTree,
@@ -162,7 +163,7 @@ def build_grad_and_update_fns(
         return _apply_step(params, ema_params, opt_state, mean_grads, accum_loss * inv, step)
 
     @jax.jit
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def single_train_step(
         params: PyTree,
         ema_params: PyTree,

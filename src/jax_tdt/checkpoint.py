@@ -18,7 +18,7 @@ from jax_tdt.features import FeatureConfig
 from jax_tdt.model import TDTConfig, TDTModel, build_tdt_model
 from jax_tdt.protocols import TokenizerProtocol
 from jax_tdt.tokenizer import SentencePieceTokenizer
-from jax_tdt.types import PRNGKeyArray, PyTree
+from jaxtyping import PRNGKeyArray, PyTree
 
 
 @dataclass(frozen=True)

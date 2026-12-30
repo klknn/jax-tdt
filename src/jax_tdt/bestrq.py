@@ -21,7 +21,8 @@ import jax
 import jax.numpy as jnp
 
 from jax_tdt.protocols import EncoderProtocol
-from jax_tdt.types import Array, Bool, Float, Int, PRNGKeyArray, typechecked
+from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray, jaxtyped
+from typeguard import typechecked
 
 
 @dataclass(frozen=True)
@@ -77,7 +78,7 @@ class RandomProjectionQuantizer:
         codebook = raw_cb / jnp.maximum(cb_norm, 1e-8)
         return cls(proj_matrix=proj_matrix, codebook=codebook)
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def quantize(
         self,
         feats: Float[Array, "batch time feat"],
@@ -106,7 +107,7 @@ class RandomProjectionQuantizer:
         return jax.lax.stop_gradient(jnp.argmax(sim, axis=-1).astype(jnp.int32))
 
 
-@typechecked
+@jaxtyped(typechecker=typechecked)
 def apply_bestrq_mask(
     feats: Float[Array, "batch time feat"],
     feat_lengths: Int[Array, "batch"],
@@ -171,7 +172,7 @@ class BestRQModel(nn.Module):
     dtype: Any = jnp.float32
 
     @nn.compact
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         feats: Float[Array, "batch time feat"],
@@ -190,7 +191,7 @@ class BestRQModel(nn.Module):
         return jnp.swapaxes(logits, 1, 2), enc_lengths
 
 
-@typechecked
+@jaxtyped(typechecker=typechecked)
 def bestrq_loss(
     logits: Float[Array, "batch codebooks sub_time cb_size"],
     targets: Int[Array, "batch codebooks sub_time"],
@@ -211,12 +212,3 @@ def bestrq_loss(
     acc = jnp.sum(correct) / denom
     mask_frac = jnp.mean(masked_sub.astype(jnp.float32))
     return loss, acc, mask_frac
-
-
-__all__ = [
-    "BestRQConfig",
-    "BestRQModel",
-    "RandomProjectionQuantizer",
-    "apply_bestrq_mask",
-    "bestrq_loss",
-]

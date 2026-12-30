@@ -17,7 +17,8 @@ from jax_tdt.predictor import (
     V2EmbeddingPredictionNetwork,
 )
 from jax_tdt.protocols import EncoderProtocol, JoinerProtocol, PredictionNetworkProtocol
-from jax_tdt.types import Array, Float, Int, typechecked
+from jaxtyping import Array, Float, Int, jaxtyped
+from typeguard import typechecked
 
 _DTYPE_MAP: dict[str, Any] = {"float32": jnp.float32, "bfloat16": jnp.bfloat16}
 
@@ -101,7 +102,7 @@ class TDTModel(nn.Module):
     def vocab_size(self) -> int:
         return self.joiner.vocab_size
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         feats: Float[Array, "batch time feat"],

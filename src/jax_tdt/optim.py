@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import optax
 
-from jax_tdt.types import Array, PyTree
+from jaxtyping import Array, PyTree
 
 _MUON_EXCLUDED_KEYS = frozenset({"token_embed", "token_head", "duration_head", "codebook_head"})
 _WD_EXCLUDED_KEYS = frozenset({"token_embed"})
@@ -265,13 +265,3 @@ def build_optimizer(
     if config.grad_clip > 0.0:
         return optax.chain(optax.clip_by_global_norm(config.grad_clip), base_opt), schedule
     return base_opt, schedule
-
-
-__all__ = [
-    "OptimConfig",
-    "build_lr_schedule",
-    "build_optimizer",
-    "make_muon_dimension_numbers",
-    "make_weight_decay_mask",
-    "resolve_schedule_steps",
-]

@@ -14,7 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.signal import resample_poly
 
-from jax_tdt.types import Array, Float, Int, PRNGKeyArray, typechecked
+from jaxtyping import Array, Float, Int, PRNGKeyArray, jaxtyped
+from typeguard import typechecked
 
 
 @dataclass(frozen=True)
@@ -168,7 +169,7 @@ class IdentityWaveformAugment:
         return [("", waveform.astype(np.float32, copy=False))]
 
 
-@typechecked
+@jaxtyped(typechecker=typechecked)
 def spec_augment(
     feats: Float[Array, "batch time feat"],
     feat_lengths: Int[Array, "batch"],
@@ -220,7 +221,7 @@ class SpecAugment:
     num_time_masks: int = 2
     max_time_mask_ratio: float = 0.15
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         feats: Float[Array, "batch time feat"],
@@ -243,7 +244,7 @@ class SpecAugment:
 class IdentityFeatureAugment:
     """No-op feature augmentation satisfying :class:`FeatureAugmentProtocol`."""
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         feats: Float[Array, "batch time feat"],

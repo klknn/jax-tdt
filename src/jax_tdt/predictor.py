@@ -10,12 +10,8 @@ import jax.numpy as jnp
 
 from jax_tdt.layers import FeedForward, build_attention_mask
 from jax_tdt.rope import apply_rope
-from jax_tdt.types import Array, Float, Int, PyTree, typechecked
-
-
-# ---------------------------------------------------------------------------
-# Finite-context window poolers + composed WindowedPredictionNetwork
-# ---------------------------------------------------------------------------
+from jaxtyping import Array, Float, Int, PyTree, jaxtyped
+from typeguard import typechecked
 
 
 class ConcatPooler(nn.Module):
@@ -99,7 +95,7 @@ class WindowedPredictionNetwork(nn.Module):
     def output_dim(self) -> int:
         return int(getattr(self.pooler, "output_dim"))
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         targets: Int[Array, "batch target"],
@@ -114,7 +110,7 @@ class WindowedPredictionNetwork(nn.Module):
         )
         return self.pooler(windows, deterministic=deterministic)
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def predict_context(
         self,
         context_tokens: Int[Array, "batch context"],
@@ -127,7 +123,7 @@ class WindowedPredictionNetwork(nn.Module):
             )
         return self.pooler(self.embedding(context_tokens), deterministic=deterministic)
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def init_state(
         self,
         batch_size: int,
@@ -135,7 +131,7 @@ class WindowedPredictionNetwork(nn.Module):
         context = jnp.full((batch_size, self.context_size), self.blank_id, dtype=jnp.int32)
         return self.predict_context(context, deterministic=True), context
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def step(
         self,
         token: Int[Array, "batch"],
@@ -197,11 +193,6 @@ def V2EmbeddingPredictionNetwork(
     )
 
 
-# ---------------------------------------------------------------------------
-# Stateful predictors: LSTM & Causal Local-Attention Transformer
-# ---------------------------------------------------------------------------
-
-
 class LSTMPredictionNetwork(nn.Module):
     """Multi-layer LSTM prediction network with exact train/step equivalence."""
 
@@ -238,7 +229,7 @@ class LSTMPredictionNetwork(nn.Module):
     def output_dim(self) -> int:
         return self.hidden_dim
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         targets: Int[Array, "batch target"],
@@ -260,7 +251,7 @@ class LSTMPredictionNetwork(nn.Module):
             h = self.dropout(jnp.swapaxes(y_tm, 0, 1), deterministic=deterministic)
         return h
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def init_state(
         self,
         batch_size: int,
@@ -270,7 +261,7 @@ class LSTMPredictionNetwork(nn.Module):
         bos = jnp.full((batch_size,), self.blank_id, dtype=jnp.int32)
         return self.step(bos, zero_state, deterministic=True)
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def step(
         self,
         token: Int[Array, "batch"],
@@ -445,7 +436,7 @@ class LocalTransformerPredictionNetwork(nn.Module):
             h = self.in_proj(h)
         return self.drop(h, deterministic=deterministic)
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def __call__(
         self,
         targets: Int[Array, "batch target"],
@@ -457,7 +448,7 @@ class LocalTransformerPredictionNetwork(nn.Module):
             h = layer(h, deterministic=deterministic)
         return self.final_norm(h)
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def init_state(
         self,
         batch_size: int,
@@ -470,7 +461,7 @@ class LocalTransformerPredictionNetwork(nn.Module):
         bos = jnp.full((batch_size,), self.blank_id, dtype=jnp.int32)
         return self.step(bos, zero_state, deterministic=True)
 
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def step(
         self,
         token: Int[Array, "batch"],

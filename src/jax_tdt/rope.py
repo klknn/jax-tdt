@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import jax.numpy as jnp
 
-from jax_tdt.types import Array, Float, typechecked
+from jaxtyping import Array, Float, jaxtyped
+from typeguard import typechecked
 
 
-@typechecked
+@jaxtyped(typechecker=typechecked)
 def apply_rope(
     x: Float[Array, "batch time heads head_dim"],
     positions: Float[Array, "time"] | None = None,

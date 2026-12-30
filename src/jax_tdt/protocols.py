@@ -15,7 +15,7 @@ from typing import Protocol, TypeVar, runtime_checkable
 
 import numpy as np
 
-from jax_tdt.types import Array, Float, Int, PRNGKeyArray, PyTree
+from jaxtyping import Array, Float, Int, PRNGKeyArray, PyTree
 
 
 @runtime_checkable
@@ -175,15 +175,3 @@ class DataLoaderProtocol(Protocol[_BatchT]):
     def __len__(self) -> int:
         """Return the number of mini-batches yielded per epoch."""
         ...
-
-
-__all__ = [
-    "DataLoaderProtocol",
-    "EncoderProtocol",
-    "FeatureAugmentProtocol",
-    "FeatureExtractorProtocol",
-    "JoinerProtocol",
-    "PredictionNetworkProtocol",
-    "TokenizerProtocol",
-    "WaveformAugmentProtocol",
-]

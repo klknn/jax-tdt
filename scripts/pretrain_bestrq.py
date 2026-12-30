@@ -39,7 +39,8 @@ from jax_tdt.librispeech import (
 from jax_tdt.model import TDTConfig
 from jax_tdt.optim import OptimConfig, build_optimizer, resolve_schedule_steps
 from jax_tdt.tensorboard import TensorBoardLogger
-from jax_tdt.types import Array, Float, Int, PRNGKeyArray, PyTree, typechecked
+from jaxtyping import Array, Float, Int, PRNGKeyArray, PyTree, jaxtyped
+from typeguard import typechecked
 
 
 class _NoOpTokenizer:
@@ -158,7 +159,7 @@ def _build_step_fns(
         return (z, z, z), jax.tree_util.tree_map(jnp.zeros_like, params)
 
     @jax.jit
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def accum_step(
         accum_metrics: tuple[Float[Array, ""], Float[Array, ""], Float[Array, ""]],
         accum_grads: PyTree,
@@ -186,7 +187,7 @@ def _build_step_fns(
         return _apply_step(params, ema_params, opt_state, mean_g, mean_m, step)
 
     @jax.jit
-    @typechecked
+    @jaxtyped(typechecker=typechecked)
     def single_step(
         params: PyTree,
         ema_params: PyTree,
