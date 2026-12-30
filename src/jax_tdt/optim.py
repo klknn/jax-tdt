@@ -11,7 +11,7 @@ import optax
 
 from jax_tdt.types import Array, PyTree
 
-_MUON_EXCLUDED_KEYS = frozenset({"token_embed", "token_head", "duration_head"})
+_MUON_EXCLUDED_KEYS = frozenset({"token_embed", "token_head", "duration_head", "codebook_head"})
 _WD_EXCLUDED_KEYS = frozenset({"token_embed"})
 
 

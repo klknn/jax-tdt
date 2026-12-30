@@ -1,5 +1,12 @@
 """Token-and-Duration Transducer (TDT) in Flax Linen with jaxtyping."""
 
+from jax_tdt.bestrq import (
+    BestRQConfig,
+    BestRQModel,
+    RandomProjectionQuantizer,
+    apply_bestrq_mask,
+    bestrq_loss,
+)
 from jax_tdt.checkpoint import (
     LoadedCheckpoint,
     load_checkpoint,
@@ -98,6 +105,8 @@ from jax_tdt.tokenizer import SentencePieceTokenizer
 __all__ = [
     "Batch",
     "BeamHypothesis",
+    "BestRQConfig",
+    "BestRQModel",
     "CharTokenizer",
     "ConcatPooler",
     "ConformerConvModule",
@@ -127,6 +136,7 @@ __all__ = [
     "MultiHeadSelfAttention",
     "OptimConfig",
     "PredictionNetworkProtocol",
+    "RandomProjectionQuantizer",
     "ScannedBlockStack",
     "SentencePieceTokenizer",
     "SpecAugment",
@@ -146,7 +156,9 @@ __all__ = [
     "V2EmbeddingPredictionNetwork",
     "WaveformAugmentProtocol",
     "WindowedPredictionNetwork",
+    "apply_bestrq_mask",
     "apply_rope",
+    "bestrq_loss",
     "build_attention_mask",
     "build_lr_schedule",
     "build_optimizer",

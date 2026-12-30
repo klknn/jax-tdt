@@ -53,6 +53,8 @@ def build_grad_and_update_fns(
     fastemit_lambda: float,
     ema_decay: float,
     grad_accum: int,
+    freeze_encoder_steps: int = 0,
+    encoder_lr_scale: float = 1.0,
 ):
     def _batch_loss_and_grads(
         params: PyTree,
@@ -102,8 +104,22 @@ def build_grad_and_update_fns(
         loss: Array,
         step: Int[Array, ""],
     ) -> tuple[PyTree, PyTree, optax.OptState, Float[Array, ""], Float[Array, ""]]:
+        if freeze_encoder_steps > 0:
+            enc_frozen = step < jnp.int32(freeze_encoder_steps)
+            grads = dict(cast(dict[str, Any], grads))
+            grads["encoder"] = jax.tree_util.tree_map(
+                lambda g: jnp.where(enc_frozen, jnp.zeros_like(g), g), grads["encoder"]
+            )
         grad_norm = optax.global_norm(grads)
         updates, new_opt_state = optimizer.update(grads, opt_state, params)
+        if freeze_encoder_steps > 0 or encoder_lr_scale != 1.0:
+            enc_scale = (
+                jnp.where(step < jnp.int32(freeze_encoder_steps), jnp.float32(0.0), jnp.float32(encoder_lr_scale))
+                if freeze_encoder_steps > 0
+                else jnp.float32(encoder_lr_scale)
+            )
+            updates = dict(cast(dict[str, Any], updates))
+            updates["encoder"] = jax.tree_util.tree_map(lambda u: u * enc_scale, updates["encoder"])
         new_params = optax.apply_updates(params, updates)
         eff_decay = jnp.minimum(
             ema_decay, (1.0 + step.astype(jnp.float32)) / (10.0 + step.astype(jnp.float32))
@@ -305,6 +321,24 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-max-utts", type=int, default=200)
     p.add_argument("--test-max-utts", type=int, default=None)
     p.add_argument("--beam-size", type=int, default=8)
+    p.add_argument(
+        "--init-encoder",
+        type=str,
+        default=None,
+        help="Path to pretrained encoder .msgpack (e.g. from scripts/pretrain_bestrq.py) for fine-tuning",
+    )
+    p.add_argument(
+        "--freeze-encoder-steps",
+        type=int,
+        default=0,
+        help="Freeze encoder parameters for the first N update steps during fine-tuning",
+    )
+    p.add_argument(
+        "--encoder-lr-scale",
+        type=float,
+        default=1.0,
+        help="Multiplier applied to encoder parameter updates during fine-tuning",
+    )
     p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--tb-log-every", type=int, default=25)
@@ -327,10 +361,9 @@ def main() -> None:
 
     train_records: list[LibriSpeechRecord] = []
     for sp in args.train_splits:
+        sp_dir = Path(sp) if Path(sp).is_dir() else download_librispeech_split(sp, args.data_dir)
         train_records.extend(
-            parse_librispeech_split(
-                download_librispeech_split(sp, args.data_dir), max_duration_sec=args.max_duration_sec
-            )
+            parse_librispeech_split(sp_dir, max_duration_sec=args.max_duration_sec)
         )
     dev_records = parse_librispeech_split(download_librispeech_split(args.dev_split, args.data_dir), None)
     extra_dev_records = (
@@ -423,6 +456,16 @@ def main() -> None:
         jnp.ones((2, 8), dtype=jnp.int32),
         deterministic=True,
     )["params"]
+    if args.init_encoder:
+        init_enc_path = Path(args.init_encoder)
+        with open(init_enc_path, "rb") as f:
+            loaded_enc = serialization.from_bytes(params["encoder"], f.read())
+        params = {**params, "encoder": loaded_enc}
+        print(
+            f"Loaded pretrained encoder from {init_enc_path} "
+            f"(freeze_steps={args.freeze_encoder_steps}, encoder_lr_scale={args.encoder_lr_scale})",
+            flush=True,
+        )
     ema_params = jax.tree_util.tree_map(jnp.copy, params)
 
     n_params, pred_params = count_parameters(params), count_parameters(params["predictor"])
@@ -493,7 +536,15 @@ def main() -> None:
         )
 
     init_accum, accum_loss_and_grads, apply_accum_grads, single_train_step = build_grad_and_update_fns(
-        model, optimizer, feature_augment, args.sigma, args.fastemit_lambda, args.ema_decay, args.grad_accum
+        model,
+        optimizer,
+        feature_augment,
+        args.sigma,
+        args.fastemit_lambda,
+        args.ema_decay,
+        args.grad_accum,
+        freeze_encoder_steps=args.freeze_encoder_steps,
+        encoder_lr_scale=args.encoder_lr_scale,
     )
     dev_feats, dev_refs, dev_sec = _extract_eval_feats(dev_records, extractor, args.eval_max_utts)
     extra_dev = (
