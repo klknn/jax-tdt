@@ -24,6 +24,9 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
 - `src/jax_tdt/predictor.py` — Pure-composition `WindowedPredictionNetwork(pooler)` (`ConcatPooler` for `StatelessPredictionNetwork`, `MultiHeadPosPooler` for Google Botros et al. 2021 `V2EmbeddingPredictionNetwork`), `LSTMPredictionNetwork`, and `LocalTransformerPredictionNetwork` (causal local-window Transformer with fixed-size $O(L)$ KV cache).
 - `src/jax_tdt/joiner.py` — `TDTJoiner` (outputs separate token and duration logits).
 - `src/jax_tdt/model.py` — `TDTConfig`, minimal `TDTModel` container, `build_tdt_model`.
+- `src/jax_tdt/optim.py` — Portable step-based LR schedules (`cosine`, `wsd`, `inv_sqrt`) and optimizers (`adamw`, `rmspropw` [pure & LaPropW], `muon` with hidden-2D routing + `consistent_rms=0.2`, `ademamix`, `lion`) with 2D-only weight decay masking.
+- `src/jax_tdt/bestrq.py` — Lingvo/Praxis-style BEST-RQ self-supervised pretraining (`RandomProjectionQuantizer`, `apply_bestrq_mask`, `BestRQModel`, `bestrq_loss`, causal & bidirectional frame-stacking alignment).
+- `scripts/pretrain_bestrq.py` — Unlabeled 960h BEST-RQ pretraining CLI (`_NoOpTokenizer`, atomic `encoder.msgpack` checkpoints, TensorBoard logging).
 - `scripts/migrate_checkpoint.py` — CLI utility to migrate legacy flat-key `.msgpack` checkpoints to the pure-composition parameter layout.
 - `src/jax_tdt/decoding.py` — Protocol-agnostic `tdt_greedy_decode` / `tdt_beam_search`, plus on-device `vmap`-batched `make_jit_greedy_decoder` (`jax.lax.while_loop`) and `make_jit_beam_decoder` (`jax.lax.scan` + ring buffer + $O(C^2)$ 64-bit rolling-hash `logaddexp` prefix merging) used by `decode_dataset`.
 - `src/jax_tdt/features.py` — `LogMelFeatureExtractor` (80-dim Log-Mel + CMVN), `SpeedPerturbAugment`, `SpecAugment`.
@@ -90,6 +93,22 @@ This repository implements **Token-and-Duration Transducer (TDT)** (Xu et al., I
      - Full `dev-other` (2,864 utts): Greedy **CER 11.85% / WER 24.92%** (`RTF=0.00069`), Beam-8 **CER 10.86% / WER 22.92%** (`RTF=0.00192`)
      - Full `test-other` (2,939 utts): Greedy **CER 11.81% / WER 25.29%** (`RTF=0.00066`), Beam-8 **CER 10.88% / WER 23.46%** (`RTF=0.00188`)
    - Earlier paused 960h runs (legacy layout, migratable via `scripts/migrate_checkpoint.py`): `checkpoints/ls960_streaming/` and `checkpoints/ls960_conformer_lstm_8x/`.
+9. **Step-Based Optimizer Sweep (`1294533`) & BEST-RQ 960h Pretraining → LibriLight `1h` (`f46d1a7`, `d4ec706`)**:
+   - Added portable step-based schedules (`--max-updates`, `--warmup-steps`, `--decay-steps`, `--lr-schedule wsd|cosine|inv_sqrt`) and optimizers (`adamw`, `rmspropw`, `muon`, `ademamix`, `lion`) in `src/jax_tdt/optim.py`. Verified `pyright` (0 errors) and `pytest` (**80/80 passed**).
+   - **Matched 7,000-step optimizer sweep (`train-clean-100`, Pilot H-RoPE 7.29M, `warmup=1500, decay=1500, wd_mask_2d`):**
+     - **Winner — `Muon (lr=3e-3, rms=0.2) + WSD`**: `dev-clean` (200) **12.44% / 27.43%**, `dev-other` (200) **22.93% / 43.78%**, `test-clean` (200) Greedy **22.03%** / Beam-8 **19.27%** — beat the entire **14,112-step (16-epoch)** `AdamW + cosine` baseline in **half the steps (>2× step efficiency, ~1.8× wall-clock speedup)**.
+     - `AdamW (lr=2e-3) + WSD`: `dev-clean` 14.22% / 31.85%, `dev-other` 27.03% / 50.67%, `test-clean` Beam-8 22.87%.
+     - `RMSPropW + mom=0.9 (LaPropW, lr=2e-3) + WSD`: `dev-clean` 14.89% / 32.70%, `dev-other` 26.28% / 49.59%, `test-clean` Beam-8 24.21%.
+     - `Pure RMSPropW (mom=0.0, lr=6e-4) + WSD`: `dev-clean` 19.48% / 41.88%, `dev-other` 32.42% / 58.63%, `test-clean` Beam-8 32.07% (momentum is essential for fast escape & convergence on noisy batch-32 latent-alignment TDT; warmup ramp slope must stay $\le 1.33\times 10^{-6}\text{/step}$ to avoid early Conformer blank collapse).
+   - **BEST-RQ 960h pretraining (`Muon + WSD`, `25,000` steps ≈ 72 min, `4×4096` frozen codebooks, `400ms` spans, `6.97M` encoder, backed up to `/mnt/xigmanas/work/tdt/bestrq_ls960_*`):**
+     - Causal BEST-RQ (`bestrq_ls960_causal_muon`): `loss 8.32 → 5.65`, masked top-1 acc `9.52%`.
+     - Bidirectional BEST-RQ (`bestrq_ls960_bidir_muon`): `loss 8.32 → 5.29`, masked top-1 acc `11.75%`.
+   - **LibriLight `1h` (`286` utts, `62.4 min`) fine-tuning (`2,500` steps, `Muon + WSD`, zero external LM):**
+     - From-Scratch (`BPE-256`): `dev-clean` 78.00% / 107.12%, `dev-other` 74.89% / 101.52%, `test-clean` Beam-8 92.60% / 99.83%.
+     - Causal BEST-RQ → Causal FT (`BPE-256`): `dev-clean` 64.23% / 95.77%, `dev-other` 67.76% / 97.75%, `test-clean` Beam-8 57.54% / 88.78%.
+     - Bidir BEST-RQ → Causal FT (`BPE-256`): `dev-clean` 71.43% / 102.39%, `dev-other` 71.21% / 99.24% (causal conv padding mismatch hurts direct bidir→causal transfer on 1h).
+     - Bidir BEST-RQ → Bidir FT (`BPE-256`): `dev-clean` 53.09% / 85.57%, `dev-other` 58.42% / 89.59%, `test-clean` Beam-8 44.02% / 75.77%.
+     - **Bidir BEST-RQ → Bidir FT (`BPE-64`)**: `dev-clean` **43.46% / 80.13%**, `dev-other` **51.00% / 85.41%**, `test-clean` Greedy **41.01% / 79.09%**, Beam-8 **36.53% / 72.62%** (**−34.5% `dev-clean` CER / −56.1% `test-clean` Beam-8 CER vs from-scratch**).
 
 ---
 
