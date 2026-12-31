@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import dataclasses
+import functools
 import os
 import pathlib
 import shutil
@@ -152,13 +153,37 @@ class StableHLOASR:
     mode: str
     min_time: int = 16
 
+    @functools.cached_property
+    def _jit_call(
+        self,
+    ) -> Callable[[Array, Array], tuple[Array, ...]]:
+        return jax.jit(self.exported.call)
+
+    @functools.cached_property
+    def _jit_scan(
+        self,
+    ) -> Callable[[Array, Array], tuple[Array, Array]]:
+        exported = self.exported
+
+        @jax.jit
+        def _run(xs: Array, ls: Array) -> tuple[Array, Array]:
+            def _step(_: None, pair: tuple[Array, Array]):
+                x_b, l_b = pair
+                out = exported.call(x_b, l_b)
+                return None, (out[0], out[1])
+
+            _, (toks, lens) = jax.lax.scan(_step, None, (xs, ls))
+            return toks, lens
+
+        return _run
+
     def __call__(
         self,
         feats: Float[Array, "batch time feat"],
         feat_lengths: Int[Array, "batch"],
     ) -> tuple[Array, ...]:
         """Run the vmap-batched StableHLO graph on a `(batch, time, feat)` batch."""
-        return jax.jit(self.exported.call)(feats, feat_lengths)
+        return self._jit_call(feats, feat_lengths)
 
     def decode_scanned(
         self,
@@ -166,18 +191,7 @@ class StableHLOASR:
         length_batches: Int[Array, "num_batches batch"],
     ) -> tuple[Array, Array]:
         """Run `jax.lax.scan` over stacked mini-batches in one XLA dispatch."""
-
-        @jax.jit
-        def _run(xs: Array, ls: Array) -> tuple[Array, Array]:
-            def _step(_: None, pair: tuple[Array, Array]):
-                x_b, l_b = pair
-                out = self.exported.call(x_b, l_b)
-                return None, (out[0], out[1])
-
-            _, (toks, lens) = jax.lax.scan(_step, None, (xs, ls))
-            return toks, lens
-
-        return _run(feats_batches, length_batches)
+        return self._jit_scan(feats_batches, length_batches)
 
     def decode_utterances(
         self,
