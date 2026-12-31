@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
+import pathlib
 from typing import Any
 
 import flax.serialization as serialization
@@ -11,7 +11,7 @@ import jax.numpy as jnp
 from jaxtyping import PRNGKeyArray, PyTree
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
+def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(path.name + ".tmp")
     with open(tmp_path, "wb") as f:
@@ -21,7 +21,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 def save_params(path: str | os.PathLike[str], params: PyTree) -> None:
     """Atomically serialize a parameter PyTree to a `.msgpack` file."""
-    _atomic_write_bytes(Path(path), serialization.to_bytes(params))
+    _atomic_write_bytes(pathlib.Path(path), serialization.to_bytes(params))
 
 
 def load_params(
@@ -53,7 +53,7 @@ def save_train_state(
         "global_update": jnp.int32(global_update),
         "best_metric": jnp.float32(best_metric),
     }
-    _atomic_write_bytes(Path(path), serialization.to_bytes(state_tree))
+    _atomic_write_bytes(pathlib.Path(path), serialization.to_bytes(state_tree))
 
 
 def load_train_state(

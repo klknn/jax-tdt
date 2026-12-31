@@ -6,18 +6,19 @@ and `FeatureAugment`.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from fractions import Fraction
+import dataclasses
+import fractions
 
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, Float, Int, PRNGKeyArray, jaxtyped
+import jaxtyping
+from jaxtyping import Array, Float, Int, PRNGKeyArray
 import numpy as np
-from scipy.signal import resample_poly
-from typeguard import typechecked
+from scipy import signal
+import typeguard
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class FeatureConfig:
     """Log-Mel filterbank extraction hyperparameters."""
 
@@ -72,8 +73,8 @@ def speed_perturb(waveform: np.ndarray, factor: float) -> np.ndarray:
     """Resample waveform to change playback speed by `factor` (e.g., 0.9 or 1.1)."""
     if abs(factor - 1.0) < 1e-6:
         return waveform.astype(np.float32, copy=False)
-    frac = Fraction(1.0 / factor).limit_denominator(20)
-    out = resample_poly(
+    frac = fractions.Fraction(1.0 / factor).limit_denominator(20)
+    out = signal.resample_poly(
         waveform.astype(np.float32, copy=False),
         frac.numerator,
         frac.denominator,
@@ -156,7 +157,7 @@ class LogMelFeatureExtractor:
         )
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class SpeedPerturbAugment:
     """Multi-speed waveform augmentation satisfying `WaveformAugment`."""
 
@@ -170,7 +171,7 @@ class SpeedPerturbAugment:
         return views
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class IdentityWaveformAugment:
     """No-op waveform augmentation satisfying `WaveformAugment`."""
 
@@ -178,7 +179,7 @@ class IdentityWaveformAugment:
         return [("", waveform.astype(np.float32, copy=False))]
 
 
-@jaxtyped(typechecker=typechecked)
+@jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
 def spec_augment(
     feats: Float[Array, "batch time feat"],
     feat_lengths: Int[Array, "batch"],
@@ -228,7 +229,7 @@ def spec_augment(
     return jnp.where(valid_t[:, :, None], out, 0.0)
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class SpecAugment:
     """Configurable SpecAugment callable satisfying `FeatureAugment`."""
 
@@ -238,7 +239,7 @@ class SpecAugment:
     num_time_masks: int = 2
     max_time_mask_ratio: float = 0.15
 
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def __call__(
         self,
         feats: Float[Array, "batch time feat"],
@@ -257,11 +258,11 @@ class SpecAugment:
         )
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class IdentityFeatureAugment:
     """No-op feature augmentation satisfying `FeatureAugment`."""
 
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def __call__(
         self,
         feats: Float[Array, "batch time feat"],

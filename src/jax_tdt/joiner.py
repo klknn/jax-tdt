@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import flax.linen as nn
+from jax import typing as jax_typing
 import jax.numpy as jnp
-from jax.typing import DTypeLike
-from jaxtyping import Array, Float, jaxtyped
-from typeguard import typechecked
+import jaxtyping
+from jaxtyping import Array, Float
+import typeguard
 
 
 class TDTJoiner(nn.Module):
@@ -16,7 +17,7 @@ class TDTJoiner(nn.Module):
     num_durations: int
     joint_dim: int = 256
     dropout_rate: float = 0.1
-    dtype: DTypeLike = jnp.float32
+    dtype: jax_typing.DTypeLike = jnp.float32
 
     def setup(self) -> None:
         def dense(feat: int, name: str) -> nn.Dense:
@@ -33,7 +34,7 @@ class TDTJoiner(nn.Module):
         self.token_head = dense(self.vocab_size, "token_head")
         self.duration_head = dense(self.num_durations, "duration_head")
 
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def __call__(
         self,
         enc_out: Float[Array, "batch time enc_dim"],
@@ -51,7 +52,7 @@ class TDTJoiner(nn.Module):
         joint_h = self.dropout(joint_h, deterministic=deterministic)
         return self.token_head(joint_h), self.duration_head(joint_h)
 
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def join_step(
         self,
         enc_frame: Float[Array, "batch enc_dim"],

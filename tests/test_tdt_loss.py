@@ -4,17 +4,11 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-from jaxtyping import TypeCheckError
+import jaxtyping
 import numpy as np
 import pytest
 
-from jax_tdt.loss import (
-    _prepare_sample_log_probs,
-    _tdt_backward_single,
-    _tdt_forward_single,
-    hat_token_log_probs,
-    tdt_loss,
-)
+from jax_tdt import loss
 
 
 def _brute_force_tdt_nll(
@@ -32,7 +26,7 @@ def _brute_force_tdt_nll(
     if hat:
         tok_lp = (
             np.asarray(
-                hat_token_log_probs(
+                loss.hat_token_log_probs(
                     jnp.asarray(token_logits), blank_id=blank_id
                 ),
                 dtype=np.float64,
@@ -110,7 +104,7 @@ def test_tdt_loss_matches_brute_force(
     target_lens = np.array([3, 2, 0], dtype=np.int32)
 
     losses = np.asarray(
-        tdt_loss(
+        loss.tdt_loss(
             jnp.asarray(tok_logits),
             jnp.asarray(dur_logits),
             jnp.asarray(targets),
@@ -149,15 +143,17 @@ def test_forward_alpha_equals_backward_beta() -> None:
     targets = jnp.asarray(rng.integers(1, vocab, size=(u_max,), dtype=np.int32))
 
     for t_len, u_len in [(8, 4), (5, 2), (3, 0), (1, 3)]:
-        _, log_p_dur, log_p_blank, log_p_emit, _, _ = _prepare_sample_log_probs(
-            tok_logits,
-            dur_logits,
-            targets,
-            jnp.int32(u_len),
-            blank_id=0,
-            sigma=0.02,
+        _, log_p_dur, log_p_blank, log_p_emit, _, _ = (
+            loss._prepare_sample_log_probs(
+                tok_logits,
+                dur_logits,
+                targets,
+                jnp.int32(u_len),
+                blank_id=0,
+                sigma=0.02,
+            )
         )
-        _, log_z_fwd = _tdt_forward_single(
+        _, log_z_fwd = loss._tdt_forward_single(
             log_p_blank,
             log_p_emit,
             log_p_dur,
@@ -165,7 +161,7 @@ def test_forward_alpha_equals_backward_beta() -> None:
             jnp.int32(u_len),
             durations,
         )
-        beta = _tdt_backward_single(
+        beta = loss._tdt_backward_single(
             log_p_blank,
             log_p_emit,
             log_p_dur,
@@ -201,7 +197,7 @@ def test_tdt_custom_vjp_matches_finite_differences(sigma: float) -> None:
     @jax.jit
     def loss_fn(tl: jax.Array, dl: jax.Array) -> jax.Array:
         return jnp.sum(
-            tdt_loss(
+            loss.tdt_loss(
                 tl,
                 dl,
                 targets,
@@ -260,13 +256,17 @@ def test_tdt_fastemit_gradient_finite() -> None:
 
     g0_tok, g0_dur = jax.grad(
         lambda tl, dl: jnp.mean(
-            tdt_loss(tl, dl, targets, in_lens, tgt_lens, fastemit_lambda=0.0)
+            loss.tdt_loss(
+                tl, dl, targets, in_lens, tgt_lens, fastemit_lambda=0.0
+            )
         ),
         argnums=(0, 1),
     )(tok_logits, dur_logits)
     g1_tok, g1_dur = jax.grad(
         lambda tl, dl: jnp.mean(
-            tdt_loss(tl, dl, targets, in_lens, tgt_lens, fastemit_lambda=0.01)
+            loss.tdt_loss(
+                tl, dl, targets, in_lens, tgt_lens, fastemit_lambda=0.01
+            )
         ),
         argnums=(0, 1),
     )(tok_logits, dur_logits)
@@ -283,8 +283,8 @@ def test_tdt_loss_jaxtyping_dynamic_checks() -> None:
     tgt_lens = jnp.array([2, 2], dtype=jnp.int32)
 
     # Wrong dtype: int32 token_logits should fail Float[...] check
-    with pytest.raises(TypeCheckError):
-        tdt_loss(
+    with pytest.raises(jaxtyping.TypeCheckError):
+        loss.tdt_loss(
             tok_logits.astype(jnp.int32),  # type: ignore[arg-type]
             dur_logits,
             targets,
@@ -293,8 +293,8 @@ def test_tdt_loss_jaxtyping_dynamic_checks() -> None:
         )
 
     # Wrong dtype: float32 targets should fail Int[...] check
-    with pytest.raises(TypeCheckError):
-        tdt_loss(
+    with pytest.raises(jaxtyping.TypeCheckError):
+        loss.tdt_loss(
             tok_logits,
             dur_logits,
             targets.astype(jnp.float32),  # type: ignore[arg-type]
@@ -303,8 +303,8 @@ def test_tdt_loss_jaxtyping_dynamic_checks() -> None:
         )
 
     # Mismatched batch dimension between tok_logits and dur_logits
-    with pytest.raises(TypeCheckError):
-        tdt_loss(
+    with pytest.raises(jaxtyping.TypeCheckError):
+        loss.tdt_loss(
             tok_logits,
             jnp.zeros((3, 4, 3, 5), dtype=jnp.float32),
             targets,
@@ -336,14 +336,14 @@ def test_hat_tdt_loss_matches_brute_force(
 
     # Verify HAT token probabilities form a valid normalized distribution summing to 1
     hat_lp = np.asarray(
-        hat_token_log_probs(jnp.asarray(tok_logits), blank_id=blank_id)
+        loss.hat_token_log_probs(jnp.asarray(tok_logits), blank_id=blank_id)
     )
     np.testing.assert_allclose(
         np.sum(np.exp(hat_lp), axis=-1), 1.0, rtol=1e-5, atol=1e-5
     )
 
     losses = np.asarray(
-        tdt_loss(
+        loss.tdt_loss(
             jnp.asarray(tok_logits),
             jnp.asarray(dur_logits),
             jnp.asarray(targets),
@@ -398,7 +398,7 @@ def test_hat_tdt_custom_vjp_matches_finite_differences(
     @jax.jit
     def loss_fn(tl: jax.Array, dl: jax.Array) -> jax.Array:
         return jnp.sum(
-            tdt_loss(
+            loss.tdt_loss(
                 tl,
                 dl,
                 targets,

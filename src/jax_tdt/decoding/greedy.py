@@ -3,22 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+import dataclasses
 from typing import cast
 
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, Bool, Float, Int, PyTree, jaxtyped
-from typeguard import typechecked
+import jaxtyping
+from jaxtyping import Array, Bool, Float, Int, PyTree
+import typeguard
 
-from jax_tdt.decoding.step import make_raw_step_fns
-from jax_tdt.model import TDTModel
+from jax_tdt import model as tdt_model
+from jax_tdt.decoding import step
 
 _NEG_INF = -jnp.inf
 
 
 @jax.tree_util.register_dataclass
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class _GreedyCarry:
     """Loop state carried across jax.lax.while_loop in greedy TDT decoding."""
 
@@ -34,7 +35,7 @@ class _GreedyCarry:
 
 
 @jax.tree_util.register_dataclass
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class GreedyOutput:
     """On-device greedy decode output (single utterance or vmap-batched)."""
 
@@ -46,7 +47,7 @@ class GreedyOutput:
 
 
 def make_jit_greedy_decoder(
-    model: TDTModel,
+    model: tdt_model.TDTModel,
     params: PyTree,
     *,
     max_symbols_per_step: int = 10,
@@ -55,7 +56,7 @@ def make_jit_greedy_decoder(
     [Float[Array, "batch time enc_dim"], Int[Array, "batch"]], GreedyOutput
 ]:
     """Build a vmap-batched, on-device jax.lax.while_loop TDT greedy decoder."""
-    raw = make_raw_step_fns(model, params)
+    raw = step.make_raw_step_fns(model, params)
     blank_id = model.blank_id
     dur_arr: Int[Array, "num_durations"] = jnp.asarray(
         model.durations, dtype=jnp.int32
@@ -63,7 +64,7 @@ def make_jit_greedy_decoder(
     pos_mask: Bool[Array, "num_durations"] = dur_arr > 0
     num_durs = len(model.durations)
 
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def _decode_one(
         enc_out: Float[Array, "time enc_dim"],
         enc_len: Int[Array, ""],
@@ -81,11 +82,11 @@ def make_jit_greedy_decoder(
             dur_counts=jnp.zeros((num_durs,), dtype=jnp.int32),
         )
 
-        @jaxtyped(typechecker=typechecked)
+        @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
         def cond_fn(carry: _GreedyCarry) -> Bool[Array, ""]:
             return carry.t < enc_len
 
-        @jaxtyped(typechecker=typechecked)
+        @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
         def body_fn(carry: _GreedyCarry) -> _GreedyCarry:
             tok_lp_b, dur_lp_b = raw.join_log_probs(
                 enc_out[carry.t], carry.pred_vec[None, :]
@@ -158,7 +159,7 @@ def make_jit_greedy_decoder(
 
     compiled = jax.jit(jax.vmap(_decode_one, in_axes=(0, 0)))
 
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def decode_batch(
         enc_out: Float[Array, "batch time enc_dim"],
         enc_lens: Int[Array, "batch"],

@@ -9,17 +9,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jax_tdt.bestrq import (
-    BestRQModel,
-    RandomProjectionQuantizer,
-    apply_bestrq_mask,
-    bestrq_loss,
-)
-from jax_tdt.encoder import build_conformer_encoder
+from jax_tdt import bestrq, encoder
 
 
 def test_random_projection_quantizer_shapes_and_norm() -> None:
-    rpq = RandomProjectionQuantizer.create(
+    rpq = bestrq.RandomProjectionQuantizer.create(
         jax.random.PRNGKey(0),
         input_dim=8 * 80,
         codebook_dim=16,
@@ -39,7 +33,6 @@ def test_random_projection_quantizer_shapes_and_norm() -> None:
     assert codes.dtype == jnp.int32
     assert int(jnp.min(codes)) >= 0
     assert int(jnp.max(codes)) < 64
-    # Deterministic lookup on identical inputs
     codes2 = rpq.quantize(feats, stride=8)
     np.testing.assert_array_equal(np.asarray(codes), np.asarray(codes2))
 
@@ -47,7 +40,7 @@ def test_random_projection_quantizer_shapes_and_norm() -> None:
 def test_apply_bestrq_mask_respects_padding_and_span() -> None:
     feats = jnp.ones((2, 160, 16), dtype=jnp.float32) * 5.0
     lens = jnp.array([160, 96], dtype=jnp.int32)
-    masked_feats, masked_sub = apply_bestrq_mask(
+    masked_feats, masked_sub = bestrq.apply_bestrq_mask(
         feats,
         lens,
         jax.random.PRNGKey(7),
@@ -58,16 +51,14 @@ def test_apply_bestrq_mask_respects_padding_and_span() -> None:
     )
     assert masked_feats.shape == (2, 160, 16)
     assert masked_sub.shape == (2, 20)
-    # Padded tail of utterance 1 (frames 96..159) must stay strictly zero and unmasked
     np.testing.assert_array_equal(np.asarray(masked_feats[1, 96:, :]), 0.0)
     assert not bool(jnp.any(masked_sub[1, 12:]))
-    # At least some valid subsampled frames should be masked
     assert bool(jnp.any(masked_sub[0]))
 
 
 @pytest.mark.parametrize("causal", [True, False])
 def test_bestrq_model_forward_and_jit_grad(causal: bool) -> None:
-    enc = build_conformer_encoder(
+    enc = encoder.build_conformer_encoder(
         d_model=32,
         num_heads=4,
         num_layers=2,
@@ -79,10 +70,10 @@ def test_bestrq_model_forward_and_jit_grad(causal: bool) -> None:
         left_context=8 if causal else None,
         dtype=jnp.bfloat16,
     )
-    model = BestRQModel(
+    model = bestrq.BestRQModel(
         encoder=enc, num_codebooks=2, codebook_size=32, dtype=jnp.bfloat16
     )
-    rpq = RandomProjectionQuantizer.create(
+    rpq = bestrq.RandomProjectionQuantizer.create(
         jax.random.PRNGKey(0),
         input_dim=8 * 16,
         codebook_dim=8,
@@ -104,7 +95,7 @@ def test_bestrq_model_forward_and_jit_grad(causal: bool) -> None:
     @jax.jit
     def loss_fn(p: dict) -> jax.Array:
         targets = rpq.quantize(feats, stride=8, causal=causal)
-        m_feats, m_sub = apply_bestrq_mask(
+        m_feats, m_sub = bestrq.apply_bestrq_mask(
             feats,
             lens,
             jax.random.PRNGKey(4),
@@ -123,8 +114,8 @@ def test_bestrq_model_forward_and_jit_grad(causal: bool) -> None:
                 rngs={"dropout": jax.random.PRNGKey(5)},
             ),
         )
-        loss, _, _ = bestrq_loss(logits, targets, m_sub)
-        return loss
+        loss_val, _, _ = bestrq.bestrq_loss(logits, targets, m_sub)
+        return loss_val
 
     val, grads = jax.value_and_grad(loss_fn)(params)
     assert jnp.isfinite(val)

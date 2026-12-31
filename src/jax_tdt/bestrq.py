@@ -13,19 +13,20 @@ Conformer/Transformer backbones):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import dataclasses
 
 import flax.linen as nn
 import jax
+from jax import typing as jax_typing
 import jax.numpy as jnp
-from jax.typing import DTypeLike
-from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray, jaxtyped
-from typeguard import typechecked
+import jaxtyping
+from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
+import typeguard
 
-from jax_tdt.protocols import Encoder
+from jax_tdt import protocols
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class BestRQConfig:
     """Configuration for BEST-RQ random-projection quantizer and masking."""
 
@@ -41,7 +42,7 @@ class BestRQConfig:
     input_feat_dim: int = 80
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class RandomProjectionQuantizer:
     """Frozen random-projection quantizer (Chiu et al., 2022).
 
@@ -80,7 +81,7 @@ class RandomProjectionQuantizer:
         codebook = raw_cb / jnp.maximum(cb_norm, 1e-8)
         return cls(proj_matrix=proj_matrix, codebook=codebook)
 
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def quantize(
         self,
         feats: Float[Array, "batch time feat"],
@@ -113,7 +114,7 @@ class RandomProjectionQuantizer:
         return jax.lax.stop_gradient(jnp.argmax(sim, axis=-1).astype(jnp.int32))
 
 
-@jaxtyped(typechecker=typechecked)
+@jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
 def apply_bestrq_mask(
     feats: Float[Array, "batch time feat"],
     feat_lengths: Int[Array, "batch"],
@@ -193,13 +194,13 @@ def apply_bestrq_mask(
 class BestRQModel(nn.Module):
     """Encoder + lightweight multi-codebook classification head for BEST-RQ pretraining."""
 
-    encoder: Encoder
+    encoder: protocols.Encoder
     num_codebooks: int = 1
     codebook_size: int = 8192
-    dtype: DTypeLike = jnp.float32
+    dtype: jax_typing.DTypeLike = jnp.float32
 
     @nn.compact
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def __call__(
         self,
         feats: Float[Array, "batch time feat"],
@@ -224,7 +225,7 @@ class BestRQModel(nn.Module):
         return jnp.swapaxes(logits, 1, 2), enc_lengths
 
 
-@jaxtyped(typechecker=typechecked)
+@jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
 def bestrq_loss(
     logits: Float[Array, "batch codebooks sub_time cb_size"],
     targets: Int[Array, "batch codebooks sub_time"],

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
+import pathlib
 from typing import Any
 
 
@@ -11,18 +11,18 @@ class TensorBoardLogger:
     """Thin wrapper around `tensorboardX.SummaryWriter` with graceful fallback."""
 
     def __init__(self, log_dir: str | os.PathLike[str] | None) -> None:
-        self.log_dir = Path(log_dir) if log_dir is not None else None
+        self.log_dir = pathlib.Path(log_dir) if log_dir is not None else None
         self._writer: Any = None
         if self.log_dir is not None:
             try:
-                from tensorboardX import SummaryWriter  # type: ignore[import-not-found]
+                import tensorboardX  # type: ignore[import-not-found]
             except ImportError as exc:
                 raise RuntimeError(
                     "tensorboardX is required for TensorBoard logging. "
                     "Install with: pip install tensorboard tensorboardX"
                 ) from exc
             self.log_dir.mkdir(parents=True, exist_ok=True)
-            self._writer = SummaryWriter(logdir=str(self.log_dir))
+            self._writer = tensorboardX.SummaryWriter(logdir=str(self.log_dir))
 
     @property
     def enabled(self) -> bool:

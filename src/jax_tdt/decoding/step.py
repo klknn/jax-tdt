@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+import dataclasses
 from typing import Any, cast
 
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, Float, Int, PyTree, jaxtyped
-from typeguard import typechecked
+import jaxtyping
+from jaxtyping import Array, Float, Int, PyTree
+import typeguard
 
-from jax_tdt.loss import hat_token_log_probs
-from jax_tdt.model import TDTModel
+from jax_tdt import loss
+from jax_tdt import model as tdt_model
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class TDTDecodeFns:
     """Protocol-agnostic step callbacks used by greedy and beam TDT decoders."""
 
@@ -31,7 +32,9 @@ class TDTDecodeFns:
     ]
 
 
-def make_raw_step_fns(model: TDTModel, params: PyTree) -> TDTDecodeFns:
+def make_raw_step_fns(
+    model: tdt_model.TDTModel, params: PyTree
+) -> TDTDecodeFns:
     """Build pure single-step callbacks suitable for lax.scan / while_loop."""
     params_map = cast(Mapping[str, Any], params)
     pred_mod = cast(nn.Module, model.predictor)
@@ -85,7 +88,7 @@ def make_raw_step_fns(model: TDTModel, params: PyTree) -> TDTDecodeFns:
             ),
         )
         tok_lp = (
-            hat_token_log_probs(tok_logits, blank_id=model.blank_id)
+            loss.hat_token_log_probs(tok_logits, blank_id=model.blank_id)
             if model.hat
             else jax.nn.log_softmax(tok_logits.astype(jnp.float32), axis=-1)
         )
@@ -99,13 +102,17 @@ def make_raw_step_fns(model: TDTModel, params: PyTree) -> TDTDecodeFns:
     )
 
 
-def make_decode_fns(model: TDTModel, params: PyTree) -> TDTDecodeFns:
+def make_decode_fns(model: tdt_model.TDTModel, params: PyTree) -> TDTDecodeFns:
     """Build JIT-compiled step callbacks for Python-loop greedy/beam decoders."""
     raw = make_raw_step_fns(model, params)
     return TDTDecodeFns(
         init_pred_state=jax.jit(raw.init_pred_state),
-        pred_step=jax.jit(jaxtyped(typechecker=typechecked)(raw.pred_step)),
+        pred_step=jax.jit(
+            jaxtyping.jaxtyped(typechecker=typeguard.typechecked)(raw.pred_step)
+        ),
         join_log_probs=jax.jit(
-            jaxtyped(typechecker=typechecked)(raw.join_log_probs)
+            jaxtyping.jaxtyped(typechecker=typeguard.typechecked)(
+                raw.join_log_probs
+            )
         ),
     )

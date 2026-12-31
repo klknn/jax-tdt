@@ -10,7 +10,7 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 import argparse
 from collections.abc import Sequence
-from pathlib import Path
+import pathlib
 import time
 from typing import Any, cast
 
@@ -21,46 +21,24 @@ import numpy as np
 import optax
 import soundfile as sf
 
-from jax_tdt.bestrq import (
-    BestRQModel,
-    RandomProjectionQuantizer,
-    apply_bestrq_mask,
-    bestrq_loss,
+from jax_tdt import (
+    bestrq,
+    checkpoint,
+    config,
+    data,
+    export,
+    features,
+    librispeech,
+    metrics,
+    optim,
+    protocols,
+    tensorboard,
+    train_utils,
 )
-from jax_tdt.checkpoint import (
-    load_params,
-    load_train_state,
-    save_params,
-    save_train_state,
-)
-from jax_tdt.config import BestRQExperiment, TDTExperiment, load_config
-from jax_tdt.data import (
-    CharTokenizer,
-    GrainDataLoader,
-    load_an4_datasets,
-)
-from jax_tdt.decoding import decode_dataset
-from jax_tdt.export import export_stablehlo
-from jax_tdt.features import LogMelFeatureExtractor, SpeedPerturbAugment
-from jax_tdt.librispeech import (
-    GrainLibriSpeechDataLoader,
-    LibriSpeechRecord,
-    download_librispeech_split,
-    parse_librispeech_split,
-)
-from jax_tdt.loss import tdt_loss
-from jax_tdt.metrics import compute_cer, compute_wer
-from jax_tdt.model import TDTModel
-from jax_tdt.optim import build_optimizer
-from jax_tdt.protocols import Tokenizer
-from jax_tdt.tensorboard import TensorBoardLogger
-from jax_tdt.tokenizer import SentencePieceTokenizer
-from jax_tdt.train_utils import (
-    configure_jax,
-    count_parameters,
-    load_librispeech_splits,
-    update_ema,
-)
+from jax_tdt import loss as tdt_loss_mod
+from jax_tdt import model as tdt_model
+from jax_tdt import tokenizer as spm_tokenizer
+from jax_tdt.decoding import dataset as decoding_dataset
 
 
 class _NoOpTokenizer:
@@ -82,8 +60,8 @@ class _NoOpTokenizer:
 
 
 def _extract_ls_eval(
-    records: list[LibriSpeechRecord],
-    extractor: LogMelFeatureExtractor,
+    records: list[librispeech.LibriSpeechRecord],
+    extractor: features.LogMelFeatureExtractor,
     max_utts: int | None,
 ) -> tuple[list[np.ndarray], list[str], float]:
     subset = records[:max_utts] if max_utts is not None else records
@@ -97,16 +75,16 @@ def _extract_ls_eval(
 
 
 def _eval_split(
-    model: TDTModel,
+    model: tdt_model.TDTModel,
     params: PyTree,
-    tokenizer: Tokenizer,
+    tok: protocols.Tokenizer,
     feats: list[np.ndarray],
     refs: list[str],
     *,
     mode: str = "greedy",
     beam_size: int = 8,
 ) -> tuple[float, float, float]:
-    pred_ids, stats = decode_dataset(
+    pred_ids, stats = decoding_dataset.decode_dataset(
         model,
         params,
         feats,
@@ -114,34 +92,34 @@ def _eval_split(
         beam_size=beam_size,
         max_symbols_per_step=5,
     )
-    hyps = [tokenizer.decode(ids) for ids in pred_ids]
-    cer = compute_cer(refs, hyps).error_rate * 100.0
-    wer = compute_wer(refs, hyps).error_rate * 100.0
+    hyps = [tok.decode(ids) for ids in pred_ids]
+    cer = metrics.compute_cer(refs, hyps).error_rate * 100.0
+    wer = metrics.compute_wer(refs, hyps).error_rate * 100.0
     return cer, wer, float(stats.get("frames_per_step", 0.0))
 
 
-def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
-    workdir = Path(cfg.workdir)
+def _train_tdt(cfg: config.TDTExperiment, resume: bool) -> None:
+    workdir = pathlib.Path(cfg.workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    extractor = LogMelFeatureExtractor(cfg.feature_config)
-    spm_path: Path | None = None
+    extractor = features.LogMelFeatureExtractor(cfg.feature_config)
+    spm_path: pathlib.Path | None = None
 
     if cfg.dataset == "an4":
-        train_u, val_u, test_u, tokenizer = load_an4_datasets(
+        train_u, val_u, test_u, tok = data.load_an4_datasets(
             data_dir=cfg.data_dir,
-            tokenizer=CharTokenizer(),
+            tokenizer=data.CharTokenizer(),
             feature_extractor=extractor,
-            waveform_augment=SpeedPerturbAugment(cfg.speed_factors),
+            waveform_augment=features.SpeedPerturbAugment(cfg.speed_factors),
             val_speakers=cfg.val_speakers,
             seed=cfg.seed,
         )
-        train_loader = GrainDataLoader(
+        train_loader = data.GrainDataLoader(
             train_u,
             batch_size=cfg.batch_size,
             shuffle=True,
             drop_last=True,
             seed=cfg.seed,
-            pad_token_id=tokenizer.blank_id,
+            pad_token_id=tok.blank_id,
         )
         dev_feats = [u.feats for u in val_u]
         dev_refs = [u.text for u in val_u]
@@ -150,28 +128,28 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
             ("test", [u.feats for u in test_u], [u.text for u in test_u])
         ]
     else:
-        train_recs = load_librispeech_splits(
+        train_recs = train_utils.load_librispeech_splits(
             cfg.train_splits, cfg.data_dir, cfg.max_duration_sec
         )
-        dev_recs = parse_librispeech_split(
-            download_librispeech_split(cfg.dev_split, cfg.data_dir),
+        dev_recs = librispeech.parse_librispeech_split(
+            librispeech.download_librispeech_split(cfg.dev_split, cfg.data_dir),
             max_duration_sec=None,
         )
         spm_prefix = workdir / f"spm_{cfg.spm_type}_{cfg.spm_vocab_size}"
         spm_path = spm_prefix.with_suffix(".model")
-        tokenizer = (
-            SentencePieceTokenizer(spm_path)
+        tok = (
+            spm_tokenizer.SentencePieceTokenizer(spm_path)
             if spm_path.exists()
-            else SentencePieceTokenizer.train(
+            else spm_tokenizer.SentencePieceTokenizer.train(
                 (r.text for r in train_recs),
                 model_prefix=spm_prefix,
                 vocab_size=cfg.spm_vocab_size,
                 model_type=cfg.spm_type,
             )
         )
-        train_loader = GrainLibriSpeechDataLoader(
+        train_loader = librispeech.GrainLibriSpeechDataLoader(
             train_recs,
-            tokenizer=tokenizer,
+            tokenizer=tok,
             feature_extractor=extractor,
             batch_size=cfg.batch_size,
             shuffle=True,
@@ -188,21 +166,23 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
         )
         extra_dev = None
         if cfg.extra_dev_split:
-            e_recs = parse_librispeech_split(
-                download_librispeech_split(cfg.extra_dev_split, cfg.data_dir),
+            e_recs = librispeech.parse_librispeech_split(
+                librispeech.download_librispeech_split(
+                    cfg.extra_dev_split, cfg.data_dir
+                ),
                 max_duration_sec=None,
             )
             extra_dev = _extract_ls_eval(e_recs, extractor, cfg.eval_max_utts)
         test_sets = []
         for sp in cfg.test_splits:
-            t_recs = parse_librispeech_split(
-                download_librispeech_split(sp, cfg.data_dir),
+            t_recs = librispeech.parse_librispeech_split(
+                librispeech.download_librispeech_split(sp, cfg.data_dir),
                 max_duration_sec=None,
             )
             tf, tr, _ = _extract_ls_eval(t_recs, extractor, cfg.eval_max_utts)
             test_sets.append((sp, tf, tr))
 
-    model = cfg.build_model(tokenizer.vocab_size)
+    model = cfg.build_model(tok.vocab_size)
     rng = jax.random.PRNGKey(cfg.seed)
     rng, init_rng = jax.random.split(rng)
     params = model.init(
@@ -215,7 +195,7 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
 
     if cfg.init_encoder_from and not resume:
         p_dict = dict(cast(dict[str, Any], params))
-        p_dict["encoder"] = load_params(
+        p_dict["encoder"] = checkpoint.load_params(
             cfg.init_encoder_from, p_dict["encoder"]
         )
         params = p_dict
@@ -233,10 +213,10 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
         if cfg.max_updates is not None
         else cfg.epochs
     )
-    optimizer, schedule = build_optimizer(cfg.optimizer, total_updates)
+    optimizer, schedule = optim.build_optimizer(cfg.optimizer, total_updates)
     opt_state = optimizer.init(params)
     print(
-        f"TDT model params={count_parameters(params):,} | "
+        f"TDT model params={train_utils.count_parameters(params):,} | "
         f"total_updates={total_updates:,} | opt={cfg.optimizer.optimizer}",
         flush=True,
     )
@@ -252,7 +232,9 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
             last_ep,
             global_update,
             best_wer,
-        ) = load_train_state(state_path, params, ema_params, opt_state, rng)
+        ) = checkpoint.load_train_state(
+            state_path, params, ema_params, opt_state, rng
+        )
         start_epoch = last_ep + 1
         print(f"Resumed from update={global_update}, best_wer={best_wer:.2f}%")
 
@@ -280,7 +262,7 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
                 ),
             )
             return jnp.mean(
-                tdt_loss(
+                tdt_loss_mod.tdt_loss(
                     tok_l,
                     dur_l,
                     targets,
@@ -301,7 +283,7 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
         ema: PyTree,
         ost: optax.OptState,
         grads: PyTree,
-        loss: Array,
+        loss_val: Array,
         step: Int[Array, ""],
     ) -> tuple[PyTree, PyTree, optax.OptState, Array, Array]:
         if cfg.freeze_encoder_steps > 0:
@@ -330,9 +312,9 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
         new_p = optax.apply_updates(p, updates)
         return (
             new_p,
-            update_ema(ema, new_p, step, cfg.ema_decay),
+            train_utils.update_ema(ema, new_p, step, cfg.ema_decay),
             new_ost,
-            loss,
+            loss_val,
             gnorm,
         )
 
@@ -351,8 +333,8 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
         yl: Array,
         r: PRNGKeyArray,
     ) -> tuple[Array, PyTree]:
-        loss, grads = _loss_and_grads(p, x, xl, y, yl, r)
-        return al + loss, jax.tree_util.tree_map(jnp.add, ag, grads)
+        loss_val, grads = _loss_and_grads(p, x, xl, y, yl, r)
+        return al + loss_val, jax.tree_util.tree_map(jnp.add, ag, grads)
 
     @jax.jit
     def apply_acc(
@@ -385,23 +367,23 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
         r: PRNGKeyArray,
         st: Array,
     ) -> tuple[PyTree, PyTree, optax.OptState, Array, Array]:
-        loss, grads = _loss_and_grads(p, x, xl, y, yl, r)
-        return _apply(p, ema, ost, grads, loss, st)
+        loss_val, grads = _loss_and_grads(p, x, xl, y, yl, r)
+        return _apply(p, ema, ost, grads, loss_val, st)
 
-    tb = TensorBoardLogger(workdir / "tb" if cfg.tensorboard else None)
+    tb = tensorboard.TensorBoardLogger(
+        workdir / "tb" if cfg.tensorboard else None
+    )
 
     def _run_eval(epoch: int, step: int) -> None:
         nonlocal best_wer
-        cer, wer, fps = _eval_split(
-            model, ema_params, tokenizer, dev_feats, dev_refs
-        )
+        cer, wer, fps = _eval_split(model, ema_params, tok, dev_feats, dev_refs)
         tb.add_scalar("eval/dev_cer_pct", cer, step)
         tb.add_scalar("eval/dev_wer_pct", wer, step)
         tb.add_scalar("eval/frames_per_step", fps, step)
         extra_s = ""
         if extra_dev is not None and cfg.extra_dev_split:
             ecer, ewer, _ = _eval_split(
-                model, ema_params, tokenizer, extra_dev[0], extra_dev[1]
+                model, ema_params, tok, extra_dev[0], extra_dev[1]
             )
             tag = cfg.extra_dev_split.replace("-", "_")
             tb.add_scalar(f"eval/{tag}_cer_pct", ecer, step)
@@ -412,7 +394,7 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
         mark = ""
         if wer < best_wer:
             best_wer = wer
-            save_params(workdir / "best.msgpack", ema_params)
+            checkpoint.save_params(workdir / "best.msgpack", ema_params)
             mark = " *BEST*"
         tb.flush()
         print(
@@ -494,7 +476,7 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
                 )
             if need_eval:
                 _run_eval(epoch, global_update)
-                save_train_state(
+                checkpoint.save_train_state(
                     state_path,
                     params,
                     ema_params,
@@ -511,8 +493,8 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
             epoch % cfg.eval_every == 0 or global_update >= total_updates
         ):
             _run_eval(epoch, global_update)
-        save_params(workdir / "last.msgpack", ema_params)
-        save_train_state(
+        checkpoint.save_params(workdir / "last.msgpack", ema_params)
+        checkpoint.save_train_state(
             state_path,
             params,
             ema_params,
@@ -527,16 +509,18 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
 
     best_path = workdir / "best.msgpack"
     best_params = (
-        load_params(best_path, ema_params) if best_path.exists() else ema_params
+        checkpoint.load_params(best_path, ema_params)
+        if best_path.exists()
+        else ema_params
     )
     for sp_name, tf, tr in test_sets:
         g_cer, g_wer, g_fps = _eval_split(
-            model, best_params, tokenizer, tf, tr, mode="greedy"
+            model, best_params, tok, tf, tr, mode="greedy"
         )
         b_cer, b_wer, _ = _eval_split(
             model,
             best_params,
-            tokenizer,
+            tok,
             tf,
             tr,
             mode="beam",
@@ -549,7 +533,7 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
         )
 
     if cfg.export_on_finish:
-        out_dir = export_stablehlo(
+        out_dir = export.export_stablehlo(
             model,
             best_params,
             workdir / "saved_model",
@@ -561,14 +545,14 @@ def _train_tdt(cfg: TDTExperiment, resume: bool) -> None:
     tb.close()
 
 
-def _train_bestrq(cfg: BestRQExperiment, resume: bool) -> None:
-    workdir = Path(cfg.workdir)
+def _train_bestrq(cfg: config.BestRQExperiment, resume: bool) -> None:
+    workdir = pathlib.Path(cfg.workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    extractor = LogMelFeatureExtractor(cfg.feature_config)
-    records = load_librispeech_splits(
+    extractor = features.LogMelFeatureExtractor(cfg.feature_config)
+    records = train_utils.load_librispeech_splits(
         cfg.train_splits, cfg.data_dir, cfg.max_duration_sec
     )
-    loader = GrainLibriSpeechDataLoader(
+    loader = librispeech.GrainLibriSpeechDataLoader(
         records,
         tokenizer=_NoOpTokenizer(),
         feature_extractor=extractor,
@@ -582,14 +566,14 @@ def _train_bestrq(cfg: BestRQExperiment, resume: bool) -> None:
         target_buckets=(4,),
         read_threads=cfg.read_threads,
     )
-    model = BestRQModel(
+    model = bestrq.BestRQModel(
         encoder=cfg.encoder,
         num_codebooks=cfg.bestrq.num_codebooks,
         codebook_size=cfg.bestrq.codebook_size,
     )
     rng = jax.random.PRNGKey(cfg.seed)
     rng, q_rng, init_rng = jax.random.split(rng, 3)
-    quantizer = RandomProjectionQuantizer.create(
+    quantizer = bestrq.RandomProjectionQuantizer.create(
         q_rng,
         input_dim=cfg.bestrq.subsampling_factor * cfg.bestrq.input_feat_dim,
         codebook_dim=cfg.bestrq.codebook_dim,
@@ -603,10 +587,10 @@ def _train_bestrq(cfg: BestRQExperiment, resume: bool) -> None:
         deterministic=True,
     )["params"]
     ema_params = params
-    optimizer, schedule = build_optimizer(cfg.optimizer, cfg.max_updates)
+    optimizer, schedule = optim.build_optimizer(cfg.optimizer, cfg.max_updates)
     opt_state = optimizer.init(params)
     print(
-        f"BEST-RQ params={count_parameters(params):,} | updates={cfg.max_updates:,}",
+        f"BEST-RQ params={train_utils.count_parameters(params):,} | updates={cfg.max_updates:,}",
         flush=True,
     )
 
@@ -614,7 +598,9 @@ def _train_bestrq(cfg: BestRQExperiment, resume: bool) -> None:
     state_path = workdir / "train_state.msgpack"
     if resume and state_path.exists():
         params, ema_params, opt_state, rng, epoch, global_update, best_loss = (
-            load_train_state(state_path, params, ema_params, opt_state, rng)
+            checkpoint.load_train_state(
+                state_path, params, ema_params, opt_state, rng
+            )
         )
         print(f"Resumed BEST-RQ from update={global_update}")
 
@@ -625,7 +611,7 @@ def _train_bestrq(cfg: BestRQExperiment, resume: bool) -> None:
         targets = quantizer.quantize(
             feats, stride=cfg.bestrq.subsampling_factor, causal=cfg.causal
         )
-        masked_f, masked_sub = apply_bestrq_mask(
+        masked_f, masked_sub = bestrq.apply_bestrq_mask(
             feats,
             feat_lens,
             m_rng,
@@ -647,11 +633,11 @@ def _train_bestrq(cfg: BestRQExperiment, resume: bool) -> None:
                     rngs={"dropout": d_rng},
                 ),
             )
-            loss, acc, _ = bestrq_loss(logits, targets, masked_sub)
-            return loss, acc
+            loss_val, acc, _ = bestrq.bestrq_loss(logits, targets, masked_sub)
+            return loss_val, acc
 
-        (loss, acc), grads = jax.value_and_grad(_loss, has_aux=True)(p)
-        return (loss, acc), grads
+        (loss_val, acc), grads = jax.value_and_grad(_loss, has_aux=True)(p)
+        return (loss_val, acc), grads
 
     @jax.jit
     def init_acc(p: PyTree) -> tuple[tuple[Array, Array], PyTree]:
@@ -668,8 +654,8 @@ def _train_bestrq(cfg: BestRQExperiment, resume: bool) -> None:
         xl: Array,
         r: PRNGKeyArray,
     ) -> tuple[tuple[Array, Array], PyTree]:
-        (loss, acc), grads = _metrics_and_grads(p, x, xl, r)
-        return (am[0] + loss, am[1] + acc), jax.tree_util.tree_map(
+        (loss_val, acc), grads = _metrics_and_grads(p, x, xl, r)
+        return (am[0] + loss_val, am[1] + acc), jax.tree_util.tree_map(
             jnp.add, ag, grads
         )
 
@@ -689,14 +675,16 @@ def _train_bestrq(cfg: BestRQExperiment, resume: bool) -> None:
         new_p = optax.apply_updates(p, updates)
         return (
             new_p,
-            update_ema(ema, new_p, st, cfg.ema_decay),
+            train_utils.update_ema(ema, new_p, st, cfg.ema_decay),
             new_ost,
             am[0] * inv,
             am[1] * inv,
             gnorm,
         )
 
-    tb = TensorBoardLogger(workdir / "tb" if cfg.tensorboard else None)
+    tb = tensorboard.TensorBoardLogger(
+        workdir / "tb" if cfg.tensorboard else None
+    )
     t0 = time.time()
     while global_update < cfg.max_updates:
         acc_m, acc_g = init_acc(params)
@@ -747,8 +735,8 @@ def _train_bestrq(cfg: BestRQExperiment, resume: bool) -> None:
                 or global_update >= cfg.max_updates
             ):
                 enc_p = cast(dict[str, Any], ema_params)["encoder"]
-                save_params(workdir / "encoder.msgpack", enc_p)
-                save_train_state(
+                checkpoint.save_params(workdir / "encoder.msgpack", enc_p)
+                checkpoint.save_train_state(
                     state_path,
                     params,
                     ema_params,
@@ -772,10 +760,10 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true", default=False)
     args = parser.parse_args()
 
-    cfg = load_config(args.config)
-    configure_jax(cfg.xla_cache_dir)
+    cfg = config.load_config(args.config)
+    train_utils.configure_jax(cfg.xla_cache_dir)
     print(f"JAX devices: {jax.devices()} | config: {args.config}", flush=True)
-    if isinstance(cfg, TDTExperiment):
+    if isinstance(cfg, config.TDTExperiment):
         _train_tdt(cfg, resume=args.resume)
     else:
         _train_bestrq(cfg, resume=args.resume)

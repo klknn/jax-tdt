@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+import dataclasses
 from typing import Any
 
 import jax
@@ -17,7 +17,7 @@ _MUON_EXCLUDED_KEYS = frozenset(
 _WD_EXCLUDED_KEYS = frozenset({"token_embed"})
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class OptimConfig:
     """Portable, step-based optimizer and LR schedule configuration."""
 

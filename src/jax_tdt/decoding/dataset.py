@@ -12,9 +12,8 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, Int, PyTree
 import numpy as np
 
-from jax_tdt.decoding.beam import BeamOutput, make_jit_beam_decoder
-from jax_tdt.decoding.greedy import GreedyOutput, make_jit_greedy_decoder
-from jax_tdt.model import TDTModel
+from jax_tdt import model as tdt_model
+from jax_tdt.decoding import beam, greedy
 
 
 def _bucket_time(t_max: int) -> int:
@@ -25,7 +24,7 @@ def _bucket_time(t_max: int) -> int:
 
 
 def decode_dataset(
-    model: TDTModel,
+    model: tdt_model.TDTModel,
     params: PyTree,
     feats_list: Sequence[np.ndarray],
     mode: str = "beam",
@@ -53,13 +52,13 @@ def decode_dataset(
         )
 
     if mode == "greedy":
-        greedy_batch_fn = make_jit_greedy_decoder(
+        greedy_batch_fn = greedy.make_jit_greedy_decoder(
             model, params, max_symbols_per_step=max_symbols_per_step
         )
         beam_batch_fn = None
     elif mode == "beam":
         greedy_batch_fn = None
-        beam_batch_fn = make_jit_beam_decoder(
+        beam_batch_fn = beam.make_jit_beam_decoder(
             model,
             params,
             beam_size=beam_size,
@@ -104,7 +103,7 @@ def decode_dataset(
         total_enc_frames += int(np.sum(np.asarray(enc_lens)[:bsz]))
 
         if greedy_batch_fn is not None:
-            g_out: GreedyOutput = jax.device_get(
+            g_out: greedy.GreedyOutput = jax.device_get(
                 greedy_batch_fn(enc_out, enc_lens)
             )
             total_steps += int(np.sum(g_out.num_steps[:bsz]))
@@ -116,7 +115,9 @@ def decode_dataset(
                 )
         else:
             assert beam_batch_fn is not None
-            b_out: BeamOutput = jax.device_get(beam_batch_fn(enc_out, enc_lens))
+            b_out: beam.BeamOutput = jax.device_get(
+                beam_batch_fn(enc_out, enc_lens)
+            )
             for i, idx in enumerate(chunk_idx):
                 predictions[idx] = tuple(
                     int(x)

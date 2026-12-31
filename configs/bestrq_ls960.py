@@ -4,18 +4,15 @@ from __future__ import annotations
 
 import jax.numpy as jnp
 
-from jax_tdt.bestrq import BestRQConfig
-from jax_tdt.config import BestRQExperiment
-from jax_tdt.encoder import build_conformer_encoder
-from jax_tdt.optim import OptimConfig
+from jax_tdt import bestrq, config, encoder, optim
 
 
-def get_config() -> BestRQExperiment:
+def get_config() -> config.BestRQExperiment:
     """Return 960h causal BEST-RQ pretraining config (switch causal=False for bidir)."""
-    return BestRQExperiment(
+    return config.BestRQExperiment(
         workdir="checkpoints/bestrq_ls960_causal",
         data_dir="data/librispeech",
-        encoder=build_conformer_encoder(
+        encoder=encoder.build_conformer_encoder(
             d_model=192,
             num_heads=4,
             num_layers=8,
@@ -29,7 +26,7 @@ def get_config() -> BestRQExperiment:
             use_rope=True,
             dtype=jnp.bfloat16,
         ),
-        bestrq=BestRQConfig(
+        bestrq=bestrq.BestRQConfig(
             num_codebooks=4,
             codebook_size=4096,
             codebook_dim=16,
@@ -38,7 +35,7 @@ def get_config() -> BestRQExperiment:
             noise_std=0.1,
             subsampling_factor=8,
         ),
-        optimizer=OptimConfig(
+        optimizer=optim.OptimConfig(
             optimizer="muon",
             lr_schedule="wsd",
             lr=2e-3,

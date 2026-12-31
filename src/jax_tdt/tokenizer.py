@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 import os
-from pathlib import Path
+import pathlib
 import tempfile
 
 import sentencepiece as spm
@@ -19,7 +19,7 @@ class SentencePieceTokenizer:
     """
 
     def __init__(self, model_path: str | os.PathLike[str]) -> None:
-        self.model_path = Path(model_path)
+        self.model_path = pathlib.Path(model_path)
         self.blank_id = 0
         self._sp = spm.SentencePieceProcessor()
         loaded = self._sp.Load(str(self.model_path))
@@ -37,7 +37,7 @@ class SentencePieceTokenizer:
         return {"model_path": str(self.model_path), "blank_id": self.blank_id}
 
     def __setstate__(self, state: dict[str, object]) -> None:
-        self.model_path = Path(str(state["model_path"]))
+        self.model_path = pathlib.Path(str(state["model_path"]))
         self.blank_id = int(state["blank_id"])  # type: ignore[arg-type]
         self._sp = spm.SentencePieceProcessor()
         if not self._sp.Load(str(self.model_path)):
@@ -73,13 +73,13 @@ class SentencePieceTokenizer:
         resulting tokenizer has `tokenizer.vocab_size == vocab_size + 1`
         including `blank_id = 0`.
         """
-        prefix = Path(model_prefix)
+        prefix = pathlib.Path(model_prefix)
         prefix.parent.mkdir(parents=True, exist_ok=True)
 
         with tempfile.NamedTemporaryFile(
             mode="w", encoding="utf-8", suffix=".txt", delete=False
         ) as tmp:
-            tmp_path = Path(tmp.name)
+            tmp_path = pathlib.Path(tmp.name)
             for line in texts:
                 norm = " ".join(line.strip().upper().split())
                 if norm:

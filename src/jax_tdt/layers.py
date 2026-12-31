@@ -6,12 +6,13 @@ from collections.abc import Callable
 
 import flax.linen as nn
 import jax
+from jax import typing as jax_typing
 import jax.numpy as jnp
-from jax.typing import DTypeLike
-from jaxtyping import Array, Bool, Float, Int, jaxtyped
-from typeguard import typechecked
+import jaxtyping
+from jaxtyping import Array, Bool, Float, Int
+import typeguard
 
-from jax_tdt.rope import apply_rope
+from jax_tdt import rope
 
 _ACTIVATIONS: dict[str, Callable[[Array], Array]] = {
     "gelu": nn.gelu,
@@ -20,7 +21,7 @@ _ACTIVATIONS: dict[str, Callable[[Array], Array]] = {
 }
 
 
-@jaxtyped(typechecker=typechecked)
+@jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
 def subsampled_lengths(
     lengths: Int[Array, "batch"],
     subsampling_factor: int = 4,
@@ -33,7 +34,7 @@ def subsampled_lengths(
     return (lengths + subsampling_factor - 1) // subsampling_factor
 
 
-@jaxtyped(typechecker=typechecked)
+@jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
 def build_attention_mask(
     padding_mask: Bool[Array, "batch time"],
     causal: bool = False,
@@ -73,10 +74,10 @@ class Conv2dSubsampling(nn.Module):
     dropout_rate: float = 0.1
     causal: bool = False
     subsampling_factor: int = 4
-    dtype: DTypeLike = jnp.float32
+    dtype: jax_typing.DTypeLike = jnp.float32
 
     @nn.compact
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def __call__(
         self,
         feats: Float[Array, "batch time feat"],
@@ -129,7 +130,7 @@ class FeedForward(nn.Module):
     d_ff: int
     activation: str = "gelu"
     dropout_rate: float = 0.1
-    dtype: DTypeLike = jnp.float32
+    dtype: jax_typing.DTypeLike = jnp.float32
 
     @nn.compact
     def __call__(self, x: Array, deterministic: bool = True) -> Array:
@@ -167,10 +168,10 @@ class MultiHeadSelfAttention(nn.Module):
     left_context: int | None = None
     right_context: int | None = None
     use_rope: bool = True
-    dtype: DTypeLike = jnp.float32
+    dtype: jax_typing.DTypeLike = jnp.float32
 
     @nn.compact
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def __call__(
         self,
         x: Float[Array, "batch time d_model"],
@@ -202,7 +203,7 @@ class MultiHeadSelfAttention(nn.Module):
         q, k, v = q[:, :, 0], k[:, :, 0], v[:, :, 0]
 
         if self.use_rope:
-            q, k = apply_rope(q), apply_rope(k)
+            q, k = rope.apply_rope(q), rope.apply_rope(k)
 
         scale = jnp.asarray(head_dim**-0.5, dtype=jnp.float32)
         scores = (
@@ -243,10 +244,10 @@ class ConformerConvModule(nn.Module):
     kernel_size: int = 15
     dropout_rate: float = 0.1
     causal: bool = False
-    dtype: DTypeLike = jnp.float32
+    dtype: jax_typing.DTypeLike = jnp.float32
 
     @nn.compact
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def __call__(
         self,
         x: Float[Array, "batch time d_model"],

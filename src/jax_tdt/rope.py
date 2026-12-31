@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import jax.numpy as jnp
-from jaxtyping import Array, Float, jaxtyped
-from typeguard import typechecked
+import jaxtyping
+from jaxtyping import Array, Float
+import typeguard
 
 
-@jaxtyped(typechecker=typechecked)
+@jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
 def apply_rope(
     x: Float[Array, "batch time heads head_dim"],
     positions: Float[Array, "time"] | None = None,

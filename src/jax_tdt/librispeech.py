@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+import dataclasses
 import json
 import os
-from pathlib import Path
+import pathlib
 import tarfile
 from typing import SupportsIndex
 import urllib.request
@@ -15,13 +15,7 @@ import grain.python as pygrain
 import numpy as np
 import soundfile as sf
 
-from jax_tdt.data import Batch, Utterance, collate_utterances
-from jax_tdt.features import (
-    FeatureConfig,
-    LogMelFeatureExtractor,
-    speed_perturb,
-)
-from jax_tdt.protocols import FeatureExtractor, Tokenizer
+from jax_tdt import data, features, protocols
 
 LIBRISPEECH_BASE_URL = "https://www.openslr.org/resources/12"
 LIBRISPEECH_SPLITS = (
@@ -35,13 +29,13 @@ LIBRISPEECH_SPLITS = (
 )
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class LibriSpeechRecord:
     """Lightweight metadata entry for lazy on-the-fly LibriSpeech loading."""
 
     utt_id: str
     speaker: str
-    audio_path: Path
+    audio_path: pathlib.Path
     text: str
     duration_sec: float
 
@@ -50,13 +44,13 @@ def download_librispeech_split(
     split: str,
     data_dir: str | os.PathLike[str] = "data/librispeech",
     keep_archive: bool = False,
-) -> Path:
+) -> pathlib.Path:
     """Download and extract a LibriSpeech split if not already present."""
     if split not in LIBRISPEECH_SPLITS:
         raise ValueError(
             f"Unknown LibriSpeech split {split!r}; expected one of {LIBRISPEECH_SPLITS}"
         )
-    root = Path(data_dir)
+    root = pathlib.Path(data_dir)
     split_dir = root / "LibriSpeech" / split
     if split_dir.exists() and any(split_dir.rglob("*.trans.txt")):
         return split_dir
@@ -84,7 +78,7 @@ def parse_librispeech_split(
     use_cache: bool = True,
 ) -> list[LibriSpeechRecord]:
     """Scan a LibriSpeech split directory (with optional JSON manifest cache) and filter by duration."""
-    root = Path(split_dir)
+    root = pathlib.Path(split_dir)
     cache_path = root.parent / f".manifest_{root.name}.json"
 
     all_records: list[LibriSpeechRecord] = []
@@ -165,8 +159,8 @@ class _ExtractedLibriSpeechSource(pygrain.RandomAccessDataSource):
     def __init__(
         self,
         records: Sequence[LibriSpeechRecord],
-        tokenizer: Tokenizer,
-        feature_extractor: FeatureExtractor,
+        tokenizer: protocols.Tokenizer,
+        feature_extractor: protocols.FeatureExtractor,
         speed_factors: tuple[float, ...] = (1.0,),
         epoch_seed: int = 42,
     ) -> None:
@@ -179,7 +173,7 @@ class _ExtractedLibriSpeechSource(pygrain.RandomAccessDataSource):
     def __len__(self) -> int:
         return len(self._records)
 
-    def __getitem__(self, record_key: SupportsIndex) -> Utterance:
+    def __getitem__(self, record_key: SupportsIndex) -> data.Utterance:
         idx = int(record_key)
         element = self._records[idx]
         wav, sr = sf.read(str(element.audio_path), dtype="float32")
@@ -196,18 +190,18 @@ class _ExtractedLibriSpeechSource(pygrain.RandomAccessDataSource):
                     int(rng.integers(0, len(self._speed_factors)))
                 ]
             )
-            wav = speed_perturb(wav, factor)
+            wav = features.speed_perturb(wav, factor)
         elif (
             len(self._speed_factors) == 1
             and abs(self._speed_factors[0] - 1.0) > 1e-6
         ):
-            wav = speed_perturb(wav, self._speed_factors[0])
+            wav = features.speed_perturb(wav, self._speed_factors[0])
 
         feats = self._extractor(wav)
         target_ids = np.array(
             self._tokenizer.encode(element.text), dtype=np.int32
         )
-        return Utterance(
+        return data.Utterance(
             utt_id=element.utt_id,
             speaker=element.speaker,
             text=element.text,
@@ -222,8 +216,8 @@ class GrainLibriSpeechDataLoader:
     def __init__(
         self,
         records: Sequence[LibriSpeechRecord],
-        tokenizer: Tokenizer,
-        feature_extractor: FeatureExtractor | None = None,
+        tokenizer: protocols.Tokenizer,
+        feature_extractor: protocols.FeatureExtractor | None = None,
         batch_size: int = 8,
         shuffle: bool = True,
         bucket_sort: bool = True,
@@ -237,8 +231,8 @@ class GrainLibriSpeechDataLoader:
     ) -> None:
         self._records = list(records)
         self._tokenizer = tokenizer
-        self._extractor = feature_extractor or LogMelFeatureExtractor(
-            FeatureConfig()
+        self._extractor = feature_extractor or features.LogMelFeatureExtractor(
+            features.FeatureConfig()
         )
         self._batch_size = batch_size
         self._shuffle = shuffle
@@ -284,12 +278,12 @@ class GrainLibriSpeechDataLoader:
                 ordered.append(self._records[int(idx)])
         return ordered
 
-    def __iter__(self) -> Iterator[Batch]:
+    def __iter__(self) -> Iterator[data.Batch]:
         epoch_seed = self._base_seed + self._epoch
         self._epoch += 1
 
-        def _batch_fn(utterances: Sequence[Utterance]) -> Batch:
-            return collate_utterances(
+        def _batch_fn(utterances: Sequence[data.Utterance]) -> data.Batch:
+            return data.collate_utterances(
                 utterances,
                 pad_token_id=self._tokenizer.blank_id,
                 time_buckets=self._time_buckets,

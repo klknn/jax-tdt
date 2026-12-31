@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import dataclasses
 
 import jax.numpy as jnp
-from jaxtyping import Array, Float, PyTree, jaxtyped
+import jaxtyping
+from jaxtyping import Array, Float, PyTree
 import numpy as np
-from typeguard import typechecked
+import typeguard
 
-from jax_tdt.decoding.step import TDTDecodeFns
+from jax_tdt.decoding import step
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class BeamHypothesis:
     """Single hypothesis produced by Python TDT beam search."""
 
@@ -20,7 +21,7 @@ class BeamHypothesis:
     score: float
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class DecodeResult:
     """Decoding result with TDT frame-skipping diagnostics."""
 
@@ -49,11 +50,11 @@ def _merge_hyp(
     bucket[tokens] = score if prev is None else _logaddexp_scalar(prev, score)
 
 
-@jaxtyped(typechecker=typechecked)
+@jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
 def tdt_greedy_decode(
     enc_out: Float[Array, "time enc_dim"],
     enc_len: int,
-    decode_fns: TDTDecodeFns,
+    decode_fns: step.TDTDecodeFns,
     durations: tuple[int, ...],
     blank_id: int = 0,
     max_symbols_per_step: int = 10,
@@ -111,11 +112,11 @@ def tdt_greedy_decode(
     )
 
 
-@jaxtyped(typechecker=typechecked)
+@jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
 def tdt_beam_search(
     enc_out: Float[Array, "time enc_dim"],
     enc_len: int,
-    decode_fns: TDTDecodeFns,
+    decode_fns: step.TDTDecodeFns,
     durations: tuple[int, ...],
     blank_id: int = 0,
     beam_size: int = 8,

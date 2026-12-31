@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from pathlib import Path
+import pathlib
 
 import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Int, PyTree
 
-from jax_tdt.librispeech import (
-    LibriSpeechRecord,
-    download_librispeech_split,
-    parse_librispeech_split,
-)
+from jax_tdt import librispeech
 
 
 def count_parameters(params: PyTree) -> int:
@@ -27,7 +23,7 @@ def configure_jax(
 ) -> None:
     """Configure persistent XLA compilation cache and default matmul precision."""
     if xla_cache_dir:
-        cache_path = Path(xla_cache_dir)
+        cache_path = pathlib.Path(xla_cache_dir)
         cache_path.mkdir(parents=True, exist_ok=True)
         jax.config.update(
             "jax_compilation_cache_dir", str(cache_path.resolve())
@@ -54,18 +50,20 @@ def update_ema(
 
 def load_librispeech_splits(
     splits: Sequence[str],
-    data_dir: str | Path,
+    data_dir: str | pathlib.Path,
     max_duration_sec: float | None = 16.7,
-) -> list[LibriSpeechRecord]:
+) -> list[librispeech.LibriSpeechRecord]:
     """Load LibriSpeech split names or local directory paths into records."""
-    records: list[LibriSpeechRecord] = []
+    records: list[librispeech.LibriSpeechRecord] = []
     for sp in splits:
         sp_dir = (
-            Path(sp)
-            if Path(sp).is_dir()
-            else download_librispeech_split(sp, data_dir)
+            pathlib.Path(sp)
+            if pathlib.Path(sp).is_dir()
+            else librispeech.download_librispeech_split(sp, data_dir)
         )
         records.extend(
-            parse_librispeech_split(sp_dir, max_duration_sec=max_duration_sec)
+            librispeech.parse_librispeech_split(
+                sp_dir, max_duration_sec=max_duration_sec
+            )
         )
     return records

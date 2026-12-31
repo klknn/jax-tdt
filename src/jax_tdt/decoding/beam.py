@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+import dataclasses
 from typing import cast
 
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, Bool, Float, Int, PyTree, UInt, jaxtyped
+import jaxtyping
+from jaxtyping import Array, Bool, Float, Int, PyTree, UInt
 import numpy as np
-from typeguard import typechecked
+import typeguard
 
-from jax_tdt.decoding.step import make_raw_step_fns
-from jax_tdt.model import TDTModel
+from jax_tdt import model as tdt_model
+from jax_tdt.decoding import step
 
 _NEG_INF = -jnp.inf
 _HASH_P1 = np.uint32(1000003)
@@ -21,7 +22,7 @@ _HASH_P2 = np.uint32(2654435761)
 
 
 @jax.tree_util.register_dataclass
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class _BeamBucket:
     """Candidate hypothesis set at one frame with 64-bit rolling prefix hashes."""
 
@@ -35,7 +36,7 @@ class _BeamBucket:
 
 
 @jax.tree_util.register_dataclass
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class _BeamSymCarry:
     """Inner jax.lax.scan carry over max_symbols_per_step within one frame."""
 
@@ -44,7 +45,7 @@ class _BeamSymCarry:
 
 
 @jax.tree_util.register_dataclass
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class BeamOutput:
     """Top-K beam search hypotheses sorted best-first (single or batched)."""
 
@@ -53,7 +54,7 @@ class BeamOutput:
     scores: Float[Array, "*batch beam"]
 
 
-@jaxtyped(typechecker=typechecked)
+@jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
 def _safe_logsumexp(vals: Float[Array, "n m"]) -> Float[Array, "n"]:
     """Row-wise logsumexp returning -inf for all--inf rows."""
     m = jnp.max(vals, axis=-1, keepdims=True)
@@ -66,7 +67,7 @@ def _safe_logsumexp(vals: Float[Array, "n m"]) -> Float[Array, "n"]:
 
 
 def make_jit_beam_decoder(
-    model: TDTModel,
+    model: tdt_model.TDTModel,
     params: PyTree,
     *,
     beam_size: int = 8,
@@ -83,7 +84,7 @@ def make_jit_beam_decoder(
     jax.lax.scan over encoder frames and merges duplicate prefixes in O(C^2)
     via 64-bit rolling hashes and exact logaddexp.
     """
-    raw = make_raw_step_fns(model, params)
+    raw = step.make_raw_step_fns(model, params)
     durations = model.durations
     blank_id = model.blank_id
     vocab_size = model.vocab_size
@@ -101,7 +102,7 @@ def make_jit_beam_decoder(
     hash_p1 = jnp.uint32(_HASH_P1)
     hash_p2 = jnp.uint32(_HASH_P2)
 
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def _merge_and_prune(bucket: _BeamBucket) -> _BeamBucket:
         c = bucket.scores.shape[0]
         valid = jnp.isfinite(bucket.scores)
@@ -120,7 +121,7 @@ def make_jit_beam_decoder(
         pruned: _BeamBucket = jax.tree_util.tree_map(
             lambda a: a[top_idx], bucket
         )
-        return replace(pruned, scores=top_scores)
+        return dataclasses.replace(pruned, scores=top_scores)
 
     def _merge_buckets(*buckets: _BeamBucket) -> _BeamBucket:
         combined: _BeamBucket = jax.tree_util.tree_map(
@@ -128,7 +129,7 @@ def make_jit_beam_decoder(
         )
         return _merge_and_prune(combined)
 
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def _decode_one(
         enc_out: Float[Array, "time enc_dim"],
         enc_len: Int[Array, ""],
@@ -152,7 +153,7 @@ def make_jit_beam_decoder(
             pred_vecs=b_pvecs,
             pred_states=b_pstates,
         )
-        init_bucket_0 = replace(
+        init_bucket_0 = dataclasses.replace(
             empty_bucket, scores=empty_bucket.scores.at[0].set(0.0)
         )
         init_future: tuple[_BeamBucket, ...] = (init_bucket_0,) + (
@@ -235,7 +236,7 @@ def make_jit_beam_decoder(
                         _NEG_INF,
                     )
                     next_active = _merge_and_prune(
-                        replace(expanded, scores=d0_sc)
+                        dataclasses.replace(expanded, scores=d0_sc)
                     )
                 else:
                     next_active = empty_bucket
@@ -256,8 +257,8 @@ def make_jit_beam_decoder(
                     )
                     fut_list[d - 1] = _merge_buckets(
                         fut_list[d - 1],
-                        replace(active, scores=b_sc),
-                        replace(expanded, scores=d_sc),
+                        dataclasses.replace(active, scores=b_sc),
+                        dataclasses.replace(expanded, scores=d_sc),
                     )
 
                 return _BeamSymCarry(
@@ -298,7 +299,7 @@ def make_jit_beam_decoder(
 
     compiled = jax.jit(jax.vmap(_decode_one, in_axes=(0, 0)))
 
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def decode_batch(
         enc_out: Float[Array, "batch time enc_dim"],
         enc_lens: Int[Array, "batch"],

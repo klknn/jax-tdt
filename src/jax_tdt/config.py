@@ -3,29 +3,31 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+import dataclasses
 import importlib.util
 import os
-from pathlib import Path
+import pathlib
 import sys
 
-from jax_tdt.bestrq import BestRQConfig
-from jax_tdt.features import FeatureConfig, SpecAugment
-from jax_tdt.model import TDTModel
-from jax_tdt.optim import OptimConfig
-from jax_tdt.protocols import Encoder, FeatureAugment
+from jax_tdt import bestrq, features, model, optim, protocols
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class TDTExperiment:
     """Self-contained Python config for TDT / HAT-TDT training & export."""
 
     workdir: str
     data_dir: str
-    build_model: Callable[[int], TDTModel]
-    optimizer: OptimConfig = field(default_factory=OptimConfig)
-    feature_config: FeatureConfig = field(default_factory=FeatureConfig)
-    feature_augment: FeatureAugment = field(default_factory=SpecAugment)
+    build_model: Callable[[int], model.TDTModel]
+    optimizer: optim.OptimConfig = dataclasses.field(
+        default_factory=optim.OptimConfig
+    )
+    feature_config: features.FeatureConfig = dataclasses.field(
+        default_factory=features.FeatureConfig
+    )
+    feature_augment: protocols.FeatureAugment = dataclasses.field(
+        default_factory=features.SpecAugment
+    )
 
     # Dataset ("librispeech" or "an4")
     dataset: str = "librispeech"
@@ -71,16 +73,22 @@ class TDTExperiment:
     seed: int = 42
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class BestRQExperiment:
     """Self-contained Python config for BEST-RQ self-supervised pretraining."""
 
     workdir: str
     data_dir: str
-    encoder: Encoder
-    bestrq: BestRQConfig = field(default_factory=BestRQConfig)
-    optimizer: OptimConfig = field(default_factory=OptimConfig)
-    feature_config: FeatureConfig = field(default_factory=FeatureConfig)
+    encoder: protocols.Encoder
+    bestrq: bestrq.BestRQConfig = dataclasses.field(
+        default_factory=bestrq.BestRQConfig
+    )
+    optimizer: optim.OptimConfig = dataclasses.field(
+        default_factory=optim.OptimConfig
+    )
+    feature_config: features.FeatureConfig = dataclasses.field(
+        default_factory=features.FeatureConfig
+    )
 
     train_splits: tuple[str, ...] = (
         "train-clean-100",
@@ -111,7 +119,7 @@ ExperimentConfig = TDTExperiment | BestRQExperiment
 
 def load_config(path: str | os.PathLike[str]) -> ExperimentConfig:
     """Load an experiment config by calling `get_config()` from a `.py` file."""
-    cfg_path = Path(path).resolve()
+    cfg_path = pathlib.Path(path).resolve()
     if not cfg_path.is_file():
         raise FileNotFoundError(f"Config file not found: {cfg_path}")
 

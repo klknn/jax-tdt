@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+import dataclasses
 import os
-from pathlib import Path
+import pathlib
 import shutil
 from typing import cast
 
@@ -16,23 +16,31 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, Int, PyTree
 import numpy as np
 
-from jax_tdt.data import CharTokenizer
-from jax_tdt.decoding.beam import make_jit_beam_decoder
-from jax_tdt.decoding.greedy import make_jit_greedy_decoder
-from jax_tdt.model import TDTModel
-from jax_tdt.protocols import Tokenizer
-from jax_tdt.tokenizer import SentencePieceTokenizer
+from jax_tdt import data, protocols
+from jax_tdt import model as tdt_model
+from jax_tdt import tokenizer as spm_tokenizer
+from jax_tdt.decoding import beam, greedy
+
+_TIME_BUCKETS = (64, 256, 512, 1024, 1536, 2048, 3072, 4096)
 
 
-def _write_bytes(path: Path, data: bytes | bytearray) -> None:
+def _bucket_time(t_len: int, min_time: int) -> int:
+    t_req = max(t_len, min_time)
+    for b in _TIME_BUCKETS:
+        if t_req <= b:
+            return b
+    return ((t_req + 511) // 512) * 512
+
+
+def _write_bytes(path: pathlib.Path, payload: bytes | bytearray) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(data)
+    tmp.write_bytes(payload)
     os.replace(tmp, path)
 
 
 def export_stablehlo(
-    model: TDTModel,
+    model: tdt_model.TDTModel,
     params: PyTree,
     out_dir: str | os.PathLike[str],
     *,
@@ -44,19 +52,19 @@ def export_stablehlo(
     spm_model_path: str | os.PathLike[str] | None = None,
     platforms: Sequence[str] = ("cpu", "cuda"),
     save_mlir: bool = False,
-) -> Path:
+) -> pathlib.Path:
     """Export dynamic-shape `(batch, time, feat)` StableHLO inference graphs.
 
     Writes self-contained `.stablehlo` artifacts (`greedy.stablehlo` and
     optionally `beam.stablehlo`) with weights baked in, plus `spm.model` when
     using SentencePiece so inference needs zero model code or JSON config.
     """
-    dst = Path(out_dir)
+    dst = pathlib.Path(out_dir)
     dst.mkdir(parents=True, exist_ok=True)
 
     enc_mod = cast(nn.Module, model.encoder)
     enc_params = cast(dict[str, PyTree], params)["encoder"]
-    greedy_fn = make_jit_greedy_decoder(
+    greedy_fn = greedy.make_jit_greedy_decoder(
         model,
         params,
         max_symbols_per_step=max_symbols_per_step,
@@ -94,7 +102,7 @@ def export_stablehlo(
         )
 
     if beam_size > 0:
-        beam_fn = make_jit_beam_decoder(
+        beam_fn = beam.make_jit_beam_decoder(
             model,
             params,
             beam_size=beam_size,
@@ -127,7 +135,7 @@ def export_stablehlo(
             )
 
     if spm_model_path is not None:
-        src_spm = Path(spm_model_path)
+        src_spm = pathlib.Path(spm_model_path)
         dst_spm = dst / "spm.model"
         if src_spm.resolve() != dst_spm.resolve():
             shutil.copy2(src_spm, dst_spm)
@@ -135,14 +143,41 @@ def export_stablehlo(
     return dst
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class StableHLOASR:
     """Loaded self-contained StableHLO ASR inference graph + tokenizer."""
 
     exported: jexp.Exported
-    tokenizer: Tokenizer
+    tokenizer: protocols.Tokenizer
     mode: str
     min_time: int = 16
+
+    def __call__(
+        self,
+        feats: Float[Array, "batch time feat"],
+        feat_lengths: Int[Array, "batch"],
+    ) -> tuple[Array, ...]:
+        """Run the vmap-batched StableHLO graph on a `(batch, time, feat)` batch."""
+        return jax.jit(self.exported.call)(feats, feat_lengths)
+
+    def decode_scanned(
+        self,
+        feats_batches: Float[Array, "num_batches batch time feat"],
+        length_batches: Int[Array, "num_batches batch"],
+    ) -> tuple[Array, Array]:
+        """Run `jax.lax.scan` over stacked mini-batches in one XLA dispatch."""
+
+        @jax.jit
+        def _run(xs: Array, ls: Array) -> tuple[Array, Array]:
+            def _step(_: None, pair: tuple[Array, Array]):
+                x_b, l_b = pair
+                out = self.exported.call(x_b, l_b)
+                return None, (out[0], out[1])
+
+            _, (toks, lens) = jax.lax.scan(_step, None, (xs, ls))
+            return toks, lens
+
+        return _run(feats_batches, length_batches)
 
     def decode_utterances(
         self,
@@ -150,38 +185,49 @@ class StableHLOASR:
         *,
         batch_size: int = 32,
     ) -> list[str]:
-        """Run batched StableHLO inference over variable-length feature arrays."""
+        """Decode variable-length utterances via bucketed `jax.lax.scan` + `vmap`.
+
+        Utterances are grouped by padded length bucket into `(num_batches,
+        batch_size, t_bucket, feat)` tensors and executed on-device with one
+        `jax.lax.scan` dispatch per bucket (avoiding per-batch Python loops and
+        host-device syncs).
+        """
         n = len(feats_list)
         if n == 0:
             return []
-        order = sorted(range(n), key=lambda i: feats_list[i].shape[0])
-        hyps = [""] * n
         feat_dim = feats_list[0].shape[1]
+        buckets: dict[int, list[int]] = {}
+        for idx, arr in enumerate(feats_list):
+            t_b = _bucket_time(arr.shape[0], self.min_time)
+            buckets.setdefault(t_b, []).append(idx)
 
-        @jax.jit
-        def _call(x: Array, x_len: Array):
-            return self.exported.call(x, x_len)
+        hyps = [""] * n
+        for t_bucket, idxs in buckets.items():
+            count = len(idxs)
+            bsz = min(batch_size, count)
+            n_batches = (count + bsz - 1) // bsz
+            x_np = np.zeros((n_batches * bsz, t_bucket, feat_dim), np.float32)
+            l_np = np.zeros((n_batches * bsz,), np.int32)
+            for pos, idx in enumerate(idxs):
+                arr = feats_list[idx]
+                x_np[pos, : arr.shape[0], :] = arr
+                l_np[pos] = arr.shape[0]
 
-        for start in range(0, n, batch_size):
-            idxs = order[start : start + batch_size]
-            bsz = len(idxs)
-            raw_max = max(feats_list[i].shape[0] for i in idxs)
-            t_pad = max(self.min_time, ((raw_max + 31) // 32) * 32)
-            x_np = np.zeros((bsz, t_pad, feat_dim), dtype=np.float32)
-            len_np = np.zeros((bsz,), dtype=np.int32)
-            for bi, idx in enumerate(idxs):
-                t_i = feats_list[idx].shape[0]
-                x_np[bi, :t_i, :] = feats_list[idx]
-                len_np[bi] = t_i
-
-            out = _call(jnp.asarray(x_np), jnp.asarray(len_np))
-            toks_np = np.asarray(out[0])
-            lens_np = np.asarray(out[1])
-            for bi, idx in enumerate(idxs):
+            toks, lens = self.decode_scanned(
+                jnp.asarray(x_np.reshape(n_batches, bsz, t_bucket, feat_dim)),
+                jnp.asarray(l_np.reshape(n_batches, bsz)),
+            )
+            toks_flat = np.asarray(toks).reshape(
+                n_batches * bsz, *toks.shape[2:]
+            )
+            lens_flat = np.asarray(lens).reshape(
+                n_batches * bsz, *lens.shape[2:]
+            )
+            for pos, idx in enumerate(idxs):
                 if self.mode == "beam":
-                    seq = toks_np[bi, 0, : int(lens_np[bi, 0])].tolist()
+                    seq = toks_flat[pos, 0, : int(lens_flat[pos, 0])].tolist()
                 else:
-                    seq = toks_np[bi, : int(lens_np[bi])].tolist()
+                    seq = toks_flat[pos, : int(lens_flat[pos])].tolist()
                 hyps[idx] = self.tokenizer.decode(seq)
         return hyps
 
@@ -192,7 +238,7 @@ def load_stablehlo(
     mode: str = "greedy",
 ) -> StableHLOASR:
     """Deserialize a StableHLO SavedModel directory without model code or JSON."""
-    root = Path(model_dir)
+    root = pathlib.Path(model_dir)
     if mode not in ("greedy", "beam"):
         raise ValueError(f"Unknown mode {mode!r}; expected 'greedy' or 'beam'")
     blob_path = root / f"{mode}.stablehlo"
@@ -201,9 +247,9 @@ def load_stablehlo(
 
     exported = jexp.deserialize(bytearray(blob_path.read_bytes()))
     spm_path = root / "spm.model"
-    tokenizer: Tokenizer = (
-        SentencePieceTokenizer(spm_path)
+    tok: protocols.Tokenizer = (
+        spm_tokenizer.SentencePieceTokenizer(spm_path)
         if spm_path.is_file()
-        else CharTokenizer()
+        else data.CharTokenizer()
     )
-    return StableHLOASR(exported=exported, tokenizer=tokenizer, mode=mode)
+    return StableHLOASR(exported=exported, tokenizer=tok, mode=mode)

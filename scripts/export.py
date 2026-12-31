@@ -3,17 +3,13 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
+import pathlib
 
 import jax
 import jax.numpy as jnp
 
-from jax_tdt.checkpoint import load_params
-from jax_tdt.config import TDTExperiment, load_config
-from jax_tdt.data import CharTokenizer
-from jax_tdt.export import export_stablehlo
-from jax_tdt.protocols import Tokenizer
-from jax_tdt.tokenizer import SentencePieceTokenizer
+from jax_tdt import checkpoint, config, data, export, protocols
+from jax_tdt import tokenizer as spm_tokenizer
 
 
 def main() -> None:
@@ -40,36 +36,36 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    cfg = load_config(args.config)
-    if not isinstance(cfg, TDTExperiment):
+    cfg = config.load_config(args.config)
+    if not isinstance(cfg, config.TDTExperiment):
         raise TypeError("StableHLO export requires a TDTExperiment config.")
 
-    spm_path = Path(args.spm_model) if args.spm_model else None
+    spm_path = pathlib.Path(args.spm_model) if args.spm_model else None
     if spm_path is None and cfg.dataset != "an4":
         candidate = (
-            Path(args.ckpt).parent
+            pathlib.Path(args.ckpt).parent
             / f"spm_{cfg.spm_type}_{cfg.spm_vocab_size}.model"
         )
         if candidate.is_file():
             spm_path = candidate
 
-    tokenizer: Tokenizer = (
-        SentencePieceTokenizer(spm_path)
+    tok: protocols.Tokenizer = (
+        spm_tokenizer.SentencePieceTokenizer(spm_path)
         if spm_path is not None
-        else CharTokenizer()
+        else data.CharTokenizer()
     )
-    model = cfg.build_model(tokenizer.vocab_size)
-    template = model.init(
+    tdt_model = cfg.build_model(tok.vocab_size)
+    template = tdt_model.init(
         jax.random.PRNGKey(0),
         jnp.zeros((1, 32, cfg.feature_config.n_mels), jnp.float32),
         jnp.array([32], jnp.int32),
         jnp.ones((1, 4), jnp.int32),
         deterministic=True,
     )["params"]
-    params = load_params(args.ckpt, template)
+    params = checkpoint.load_params(args.ckpt, template)
 
-    out_dir = export_stablehlo(
-        model,
+    out_dir = export.export_stablehlo(
+        tdt_model,
         params,
         args.out,
         feat_dim=cfg.feature_config.n_mels,

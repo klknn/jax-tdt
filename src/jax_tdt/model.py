@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import flax.linen as nn
-from jaxtyping import Array, Float, Int, jaxtyped
-from typeguard import typechecked
+import jaxtyping
+from jaxtyping import Array, Float, Int
+import typeguard
 
-from jax_tdt.protocols import Encoder, Joiner, PredictionNetwork
+from jax_tdt import protocols
 
 
 class TDTModel(nn.Module):
@@ -17,9 +18,9 @@ class TDTModel(nn.Module):
     and `params["joiner"]`.
     """
 
-    encoder: Encoder
-    predictor: PredictionNetwork
-    joiner: Joiner
+    encoder: protocols.Encoder
+    predictor: protocols.PredictionNetwork
+    joiner: protocols.Joiner
     durations: tuple[int, ...] = (0, 1, 2, 3, 4)
     blank_id: int = 0
     hat: bool = False
@@ -45,7 +46,7 @@ class TDTModel(nn.Module):
     def vocab_size(self) -> int:
         return self.joiner.vocab_size
 
-    @jaxtyped(typechecker=typechecked)
+    @jaxtyping.jaxtyped(typechecker=typeguard.typechecked)
     def __call__(
         self,
         feats: Float[Array, "batch time feat"],

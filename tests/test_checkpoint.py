@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import pathlib
 
 import jax
 import jax.numpy as jnp
@@ -10,23 +10,20 @@ import numpy as np
 import optax
 import pytest
 
-from jax_tdt.checkpoint import (
-    load_params,
-    load_train_state,
-    save_params,
-    save_train_state,
+from jax_tdt import (
+    checkpoint,
+    config,
+    data,
+    encoder,
+    export,
+    joiner,
+    predictor,
+    tokenizer,
 )
-from jax_tdt.config import BestRQExperiment, TDTExperiment, load_config
-from jax_tdt.data import CharTokenizer
-from jax_tdt.decoding import decode_dataset
-from jax_tdt.encoder import build_conformer_encoder, build_transformer_encoder
-from jax_tdt.export import export_stablehlo, load_stablehlo
-from jax_tdt.joiner import TDTJoiner
-from jax_tdt.model import TDTModel
-from jax_tdt.predictor import build_stateless_predictor
-from jax_tdt.tokenizer import SentencePieceTokenizer
+from jax_tdt import model as tdt_model
+from jax_tdt.decoding import dataset as decoding_dataset
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def _tiny_model(
@@ -34,9 +31,9 @@ def _tiny_model(
     *,
     scan_layers: bool = False,
     hat: bool = False,
-) -> TDTModel:
-    return TDTModel(
-        encoder=build_conformer_encoder(
+) -> tdt_model.TDTModel:
+    return tdt_model.TDTModel(
+        encoder=encoder.build_conformer_encoder(
             d_model=16,
             num_heads=2,
             num_layers=2,
@@ -49,17 +46,21 @@ def _tiny_model(
             scan_layers=scan_layers,
             remat=scan_layers,
         ),
-        predictor=build_stateless_predictor(
+        predictor=predictor.build_stateless_predictor(
             vocab_size=vocab_size, embed_dim=8, context_size=2
         ),
-        joiner=TDTJoiner(vocab_size=vocab_size, num_durations=3, joint_dim=16),
+        joiner=joiner.TDTJoiner(
+            vocab_size=vocab_size, num_durations=3, joint_dim=16
+        ),
         durations=(0, 1, 2),
         hat=hat,
     )
 
 
 @pytest.mark.parametrize("scan_layers", [False, True])
-def test_params_msgpack_roundtrip(tmp_path: Path, scan_layers: bool) -> None:
+def test_params_msgpack_roundtrip(
+    tmp_path: pathlib.Path, scan_layers: bool
+) -> None:
     model = _tiny_model(scan_layers=scan_layers, hat=True)
     params = model.init(
         jax.random.PRNGKey(0),
@@ -70,11 +71,11 @@ def test_params_msgpack_roundtrip(tmp_path: Path, scan_layers: bool) -> None:
     )["params"]
 
     ckpt_path = tmp_path / "best.msgpack"
-    save_params(ckpt_path, params)
+    checkpoint.save_params(ckpt_path, params)
     assert not ckpt_path.with_suffix(".json").exists()
 
     fresh = jax.tree_util.tree_map(jnp.zeros_like, params)
-    loaded = load_params(ckpt_path, fresh)
+    loaded = checkpoint.load_params(ckpt_path, fresh)
     for orig, rest in zip(
         jax.tree_util.tree_leaves(params),
         jax.tree_util.tree_leaves(loaded),
@@ -83,7 +84,7 @@ def test_params_msgpack_roundtrip(tmp_path: Path, scan_layers: bool) -> None:
         np.testing.assert_allclose(np.asarray(orig), np.asarray(rest), atol=0.0)
 
 
-def test_train_state_msgpack_roundtrip(tmp_path: Path) -> None:
+def test_train_state_msgpack_roundtrip(tmp_path: pathlib.Path) -> None:
     model = _tiny_model()
     rng = jax.random.PRNGKey(9)
     params = model.init(
@@ -102,7 +103,7 @@ def test_train_state_msgpack_roundtrip(tmp_path: Path) -> None:
     params = optax.apply_updates(params, updates)
 
     state_path = tmp_path / "train_state.msgpack"
-    save_train_state(
+    checkpoint.save_train_state(
         state_path,
         params=params,
         ema_params=ema_params,
@@ -115,7 +116,7 @@ def test_train_state_msgpack_roundtrip(tmp_path: Path) -> None:
     assert not state_path.with_suffix(".json").exists()
 
     fresh = jax.tree_util.tree_map(jnp.zeros_like, params)
-    r_p, r_ema, r_opt, r_rng, ep, upd, best = load_train_state(
+    r_p, r_ema, r_opt, r_rng, ep, upd, best = checkpoint.load_train_state(
         state_path, fresh, fresh, optimizer.init(fresh), jax.random.PRNGKey(0)
     )
     assert (ep, upd) == (4, 1234)
@@ -144,43 +145,43 @@ def test_train_state_msgpack_roundtrip(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("name", "expected_cls"),
     [
-        ("an4.py", TDTExperiment),
-        ("ls100_streaming.py", TDTExperiment),
-        ("ls960_streaming.py", TDTExperiment),
-        ("bestrq_ls960.py", BestRQExperiment),
-        ("librilight_1h_ft.py", TDTExperiment),
+        ("an4.py", config.TDTExperiment),
+        ("ls100_streaming.py", config.TDTExperiment),
+        ("ls960_streaming.py", config.TDTExperiment),
+        ("bestrq_ls960.py", config.BestRQExperiment),
+        ("librilight_1h_ft.py", config.TDTExperiment),
     ],
 )
 def test_load_lingvo_style_python_configs(
     name: str, expected_cls: type
 ) -> None:
-    cfg = load_config(_REPO_ROOT / "configs" / name)
+    cfg = config.load_config(_REPO_ROOT / "configs" / name)
     assert isinstance(cfg, expected_cls)
-    if isinstance(cfg, TDTExperiment):
+    if isinstance(cfg, config.TDTExperiment):
         model = cfg.build_model(32)
-        assert isinstance(model, TDTModel)
+        assert isinstance(model, tdt_model.TDTModel)
         assert model.vocab_size == 32
 
 
 @pytest.mark.parametrize("use_spm", [False, True])
 def test_stablehlo_export_and_inference_matches_flax(
-    tmp_path: Path, use_spm: bool
+    tmp_path: pathlib.Path, use_spm: bool
 ) -> None:
     if use_spm:
         corpus = [
             "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG",
             "STABLEHLO EXPORT FOR TOKEN AND DURATION TRANSDUCER",
         ] * 10
-        tok = SentencePieceTokenizer.train(
+        tok = tokenizer.SentencePieceTokenizer.train(
             corpus, model_prefix=tmp_path / "spm", vocab_size=32
         )
-        spm_path: Path | None = tok.model_path
+        spm_path: pathlib.Path | None = tok.model_path
     else:
-        tok = CharTokenizer()
+        tok = data.CharTokenizer()
         spm_path = None
 
-    model = TDTModel(
-        encoder=build_transformer_encoder(
+    model = tdt_model.TDTModel(
+        encoder=encoder.build_transformer_encoder(
             d_model=16,
             num_heads=2,
             num_layers=1,
@@ -189,10 +190,10 @@ def test_stablehlo_export_and_inference_matches_flax(
             causal=True,
             left_context=4,
         ),
-        predictor=build_stateless_predictor(
+        predictor=predictor.build_stateless_predictor(
             vocab_size=tok.vocab_size, embed_dim=8, context_size=2
         ),
-        joiner=TDTJoiner(
+        joiner=joiner.TDTJoiner(
             vocab_size=tok.vocab_size, num_durations=3, joint_dim=16
         ),
         durations=(0, 1, 2),
@@ -207,7 +208,7 @@ def test_stablehlo_export_and_inference_matches_flax(
         deterministic=True,
     )["params"]
 
-    saved_dir = export_stablehlo(
+    saved_dir = export.export_stablehlo(
         model,
         params,
         tmp_path / "saved_model",
@@ -223,7 +224,6 @@ def test_stablehlo_export_and_inference_matches_flax(
     assert (saved_dir / "beam.stablehlo").is_file()
     assert (saved_dir / "greedy.mlir").is_file()
 
-    # Dynamic batch & time test with 3 variable-length utterances
     feats_list = [
         np.asarray(
             jax.random.normal(jax.random.PRNGKey(10 + i), (20 + 8 * i, 16))
@@ -232,7 +232,7 @@ def test_stablehlo_export_and_inference_matches_flax(
     ]
 
     for mode in ("greedy", "beam"):
-        flax_ids, _ = decode_dataset(
+        flax_ids, _ = decoding_dataset.decode_dataset(
             model,
             params,
             feats_list,
@@ -242,6 +242,6 @@ def test_stablehlo_export_and_inference_matches_flax(
         )
         flax_hyps = [tok.decode(ids) for ids in flax_ids]
 
-        asr = load_stablehlo(saved_dir, mode=mode)
+        asr = export.load_stablehlo(saved_dir, mode=mode)
         shlo_hyps = asr.decode_utterances(feats_list, batch_size=2)
         assert shlo_hyps == flax_hyps

@@ -1,10 +1,10 @@
 """Evaluation metrics (CER and WER) for speech recognition."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+import dataclasses
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class ErrorRateResult:
     """Edit distance summary statistics."""
 

@@ -4,19 +4,13 @@ from __future__ import annotations
 
 import jax.numpy as jnp
 
-from jax_tdt.config import TDTExperiment
-from jax_tdt.encoder import build_conformer_encoder
-from jax_tdt.features import SpecAugment
-from jax_tdt.joiner import TDTJoiner
-from jax_tdt.model import TDTModel
-from jax_tdt.optim import OptimConfig
-from jax_tdt.predictor import build_stateless_predictor
+from jax_tdt import config, encoder, features, joiner, model, optim, predictor
 
 
-def build_streaming_hat_model(vocab_size: int) -> TDTModel:
+def build_streaming_hat_model(vocab_size: int) -> model.TDTModel:
     """7.29M streaming 8L Causal Conformer (8x, RoPE, bf16) + Stateless HAT."""
-    return TDTModel(
-        encoder=build_conformer_encoder(
+    return model.TDTModel(
+        encoder=encoder.build_conformer_encoder(
             d_model=192,
             num_heads=4,
             num_layers=8,
@@ -30,13 +24,13 @@ def build_streaming_hat_model(vocab_size: int) -> TDTModel:
             use_rope=True,
             dtype=jnp.bfloat16,
         ),
-        predictor=build_stateless_predictor(
+        predictor=predictor.build_stateless_predictor(
             vocab_size=vocab_size,
             embed_dim=64,
             context_size=2,
             dtype=jnp.bfloat16,
         ),
-        joiner=TDTJoiner(
+        joiner=joiner.TDTJoiner(
             vocab_size=vocab_size,
             num_durations=5,
             joint_dim=256,
@@ -48,9 +42,9 @@ def build_streaming_hat_model(vocab_size: int) -> TDTModel:
     )
 
 
-def get_config() -> TDTExperiment:
+def get_config() -> config.TDTExperiment:
     """Return the LibriSpeech train-clean-100 streaming HAT-TDT config."""
-    return TDTExperiment(
+    return config.TDTExperiment(
         workdir="checkpoints/ls100_streaming",
         data_dir="data/librispeech",
         dataset="librispeech",
@@ -60,7 +54,7 @@ def get_config() -> TDTExperiment:
         test_splits=("test-clean", "test-other"),
         spm_vocab_size=512,
         build_model=build_streaming_hat_model,
-        optimizer=OptimConfig(
+        optimizer=optim.OptimConfig(
             optimizer="muon",
             lr_schedule="wsd",
             lr=3e-3,
@@ -71,7 +65,9 @@ def get_config() -> TDTExperiment:
             muon_consistent_rms=0.2,
             adam_lr_ratio=0.67,
         ),
-        feature_augment=SpecAugment(freq_mask_param=27, time_mask_param=70),
+        feature_augment=features.SpecAugment(
+            freq_mask_param=27, time_mask_param=70
+        ),
         batch_size=16,
         grad_accum=2,
         max_updates=7000,

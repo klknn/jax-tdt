@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+import dataclasses
 
-from jax_tdt.config import TDTExperiment
-from jax_tdt.optim import OptimConfig
-from ls100_streaming import get_config as base_config
+from jax_tdt import config, optim
+import ls100_streaming
 
 
-def get_config() -> TDTExperiment:
+def get_config() -> config.TDTExperiment:
     """Override the 100h streaming recipe for full 960h training."""
-    base = base_config()
-    return replace(
+    base = ls100_streaming.get_config()
+    return dataclasses.replace(
         base,
         workdir="checkpoints/ls960_streaming",
         train_splits=("train-clean-100", "train-clean-360", "train-other-500"),
-        optimizer=OptimConfig(
+        optimizer=optim.OptimConfig(
             optimizer="muon",
             lr_schedule="wsd",
             lr=3e-3,

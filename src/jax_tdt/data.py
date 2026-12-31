@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+import dataclasses
 import os
-from pathlib import Path
+import pathlib
 import re
 import tarfile
 from typing import SupportsIndex
@@ -14,16 +14,7 @@ import urllib.request
 import grain.python as pygrain
 import numpy as np
 
-from jax_tdt.features import (
-    FeatureConfig,
-    LogMelFeatureExtractor,
-    SpeedPerturbAugment,
-)
-from jax_tdt.protocols import (
-    FeatureExtractor,
-    Tokenizer,
-    WaveformAugment,
-)
+from jax_tdt import features, protocols
 
 AN4_URL = "https://dldata-public.s3.us-east-2.amazonaws.com/an4_sphere.tar.gz"
 
@@ -67,7 +58,7 @@ class CharTokenizer:
         return "".join(chars)
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class Utterance:
     """Single AN4 utterance with pre-extracted acoustic features and target IDs."""
 
@@ -78,7 +69,7 @@ class Utterance:
     target_ids: np.ndarray  # int32 (U,)
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class Batch:
     """Padded mini-batch ready for JAX/Flax training."""
 
@@ -132,9 +123,9 @@ def read_nist_sphere(path: str | os.PathLike[str]) -> tuple[np.ndarray, int]:
     return samples, sample_rate
 
 
-def download_an4(data_dir: str | os.PathLike[str] = "data") -> Path:
+def download_an4(data_dir: str | os.PathLike[str] = "data") -> pathlib.Path:
     """Download and extract CMU AN4 corpus if not already present."""
-    root = Path(data_dir)
+    root = pathlib.Path(data_dir)
     an4_dir = root / "an4"
     marker = an4_dir / "etc" / "an4_train.fileids"
     if marker.exists():
@@ -154,8 +145,8 @@ def download_an4(data_dir: str | os.PathLike[str] = "data") -> Path:
 
 
 def _parse_an4_manifest(
-    an4_dir: Path, split: str
-) -> list[tuple[str, str, Path, str]]:
+    an4_dir: pathlib.Path, split: str
+) -> list[tuple[str, str, pathlib.Path, str]]:
     """Parse AN4 fileids and transcription files for 'train' or 'test'."""
     fileids_path = an4_dir / "etc" / f"an4_{split}.fileids"
     trans_path = an4_dir / "etc" / f"an4_{split}.transcription"
@@ -170,7 +161,7 @@ def _parse_an4_manifest(
             f"Mismatched AN4 {split} manifest: {len(fileids)} fileids vs {len(trans_lines)} transcripts"
         )
 
-    entries: list[tuple[str, str, Path, str]] = []
+    entries: list[tuple[str, str, pathlib.Path, str]] = []
     for fid, tline in zip(fileids, trans_lines, strict=True):
         match = re.match(r"^(.*)\(([^()]+)\)\s*$", tline)
         if not match:
@@ -189,30 +180,36 @@ def _parse_an4_manifest(
 
 def load_an4_datasets(
     data_dir: str | os.PathLike[str] = "data",
-    tokenizer: Tokenizer | None = None,
-    feature_extractor: FeatureExtractor | None = None,
-    waveform_augment: WaveformAugment | None = None,
-    feature_config: FeatureConfig | None = None,
+    tokenizer: protocols.Tokenizer | None = None,
+    feature_extractor: protocols.FeatureExtractor | None = None,
+    waveform_augment: protocols.WaveformAugment | None = None,
+    feature_config: features.FeatureConfig | None = None,
     val_speakers: int = 6,
     speed_factors: tuple[float, ...] = (0.9, 1.0, 1.1),
     seed: int = 42,
-) -> tuple[list[Utterance], list[Utterance], list[Utterance], Tokenizer]:
+) -> tuple[
+    list[Utterance], list[Utterance], list[Utterance], protocols.Tokenizer
+]:
     """Load AN4 train, speaker-disjoint val, and official test splits.
 
     Accepts protocol-typed `tokenizer`, `feature_extractor`, and
     `waveform_augment` (applied strictly to the training split).
     """
     an4_dir = download_an4(data_dir)
-    tok: Tokenizer = tokenizer if tokenizer is not None else CharTokenizer()
-    extractor: FeatureExtractor = (
+    tok: protocols.Tokenizer = (
+        tokenizer if tokenizer is not None else CharTokenizer()
+    )
+    extractor: protocols.FeatureExtractor = (
         feature_extractor
         if feature_extractor is not None
-        else LogMelFeatureExtractor(feature_config or FeatureConfig())
+        else features.LogMelFeatureExtractor(
+            feature_config or features.FeatureConfig()
+        )
     )
-    wav_aug: WaveformAugment = (
+    wav_aug: protocols.WaveformAugment = (
         waveform_augment
         if waveform_augment is not None
-        else SpeedPerturbAugment(factors=speed_factors)
+        else features.SpeedPerturbAugment(factors=speed_factors)
     )
 
     train_manifest = _parse_an4_manifest(an4_dir, "train")
